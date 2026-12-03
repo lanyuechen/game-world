@@ -1,0 +1,11 @@
+{
+  "browser": {
+    "rewarded": "mock-rewarded"
+  },
+  "wechat": {
+    "rewarded": "adunit-REPLACE_WECHAT_REWARDED"
+  },
+  "douyin": {
+    "rewarded": "REPLACE_DOUYIN_REWARDED"
+  }
+}

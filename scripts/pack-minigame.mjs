@@ -1,0 +1,154 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const target = process.argv[2] === 'douyin' ? 'douyin' : 'wechat';
+const root = process.cwd();
+const webDir = path.join(root, `dist/${target}-web`);
+const outDir = path.join(root, `dist/${target}`);
+
+if (!fs.existsSync(webDir)) {
+  console.error(`Missing ${webDir}, run vite build first`);
+  process.exit(1);
+}
+
+// Preserve real Douyin appid across re-packs (outDir is wiped below).
+let preservedDouyinAppId = null;
+if (target === 'douyin') {
+  const prevCfg = path.join(outDir, 'project.config.json');
+  if (fs.existsSync(prevCfg)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(prevCfg, 'utf8'));
+      if (prev.appid && !String(prev.appid).includes('REPLACE')) {
+        preservedDouyinAppId = prev.appid;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+fs.rmSync(outDir, { recursive: true, force: true });
+fs.mkdirSync(outDir, { recursive: true });
+
+// Ensure bundled font path works in mini-game package root.
+const fontsSrc = path.join(root, 'public/fonts');
+if (fs.existsSync(fontsSrc)) {
+  fs.cpSync(fontsSrc, path.join(outDir, 'fonts'), { recursive: true });
+}
+
+// Copy built assets
+for (const name of fs.readdirSync(webDir)) {
+  fs.cpSync(path.join(webDir, name), path.join(outDir, name), { recursive: true });
+}
+
+// Prefer IIFE mini-game bundle; fall back to hashed vite asset from index.html.
+const iifeBundle = 'game-bundle.js';
+const indexHtml = fs.existsSync(path.join(webDir, 'index.html'))
+  ? fs.readFileSync(path.join(webDir, 'index.html'), 'utf8')
+  : '';
+const scriptMatch = indexHtml.match(/src="([^"]+\.js)"/);
+const cssMatch = indexHtml.match(/href="([^"]+\.css)"/);
+const scriptSrc = fs.existsSync(path.join(webDir, iifeBundle))
+  ? `./${iifeBundle}`
+  : (scriptMatch?.[1] ?? './assets/index.js');
+const cssHref = cssMatch?.[1];
+
+const adapterSrc = `/** Minimal runtime shims for Canvas2D mini-games (WeChat / Douyin). */
+(function () {
+  var g = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this);
+  if (typeof g.window === 'undefined') g.window = g;
+  if (typeof g.global === 'undefined') g.global = g;
+
+  var api = g.tt || g.wx || null;
+  if (api && typeof api.getSystemInfoSync === 'function') {
+    try {
+      var info = api.getSystemInfoSync();
+      g.devicePixelRatio = info.pixelRatio || 2;
+      g.innerWidth = info.windowWidth || info.screenWidth || 375;
+      g.innerHeight = info.windowHeight || info.screenHeight || 667;
+    } catch (e) {}
+  }
+
+  if (typeof g.document === 'undefined') {
+    g.document = {
+      getElementById: function () { return null; },
+      createElement: function () { return null; },
+      body: null,
+      fonts: null,
+    };
+  }
+
+  console.log('[吃饭睡觉打螺丝] ${target} adapter ready');
+})();
+`;
+
+if (target === 'wechat') {
+  fs.writeFileSync(
+    path.join(outDir, 'game.json'),
+    JSON.stringify(
+      {
+        deviceOrientation: 'portrait',
+        showStatusBar: false,
+        networkTimeout: { request: 5000, connectSocket: 5000, uploadFile: 5000, downloadFile: 5000 },
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(outDir, 'project.config.json'),
+    JSON.stringify(
+      {
+        description: '吃饭睡觉打螺丝',
+        packOptions: { ignore: [], include: [] },
+        setting: {
+          urlCheck: false,
+          es6: true,
+          postcss: true,
+          minified: true,
+        },
+        compileType: 'game',
+        appid: 'wxREPLACE_APPID',
+        projectname: '吃饭睡觉打螺丝',
+        libVersion: 'game',
+      },
+      null,
+      2,
+    ),
+  );
+} else {
+  fs.writeFileSync(
+    path.join(outDir, 'game.json'),
+    JSON.stringify({ deviceOrientation: 'portrait', showStatusBar: false }, null, 2),
+  );
+  fs.writeFileSync(
+    path.join(outDir, 'project.config.json'),
+    JSON.stringify(
+      {
+        appid: preservedDouyinAppId || 'ttREPLACE_APPID',
+        projectname: '吃饭睡觉打螺丝',
+        compileType: 'game',
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+fs.writeFileSync(path.join(outDir, 'web-adapter.js'), adapterSrc);
+fs.writeFileSync(
+  path.join(outDir, 'game.js'),
+  `require('./web-adapter.js');\nrequire('${scriptSrc.replace(/^\.\//, './')}');\n`,
+);
+
+// Drop browser-only index.html so tools don't treat this as a web project.
+const htmlPath = path.join(outDir, 'index.html');
+if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
+
+fs.writeFileSync(
+  path.join(outDir, 'README_UPLOAD.txt'),
+  `1. 用${target === 'wechat' ? '微信' : '抖音'}开发者工具导入本目录\n2. 填写真实 appid 与 configs/ads.json 广告位\n3. 浏览器产物也可直接用 dist/web 预览完整玩法\n` +
+    (cssHref ? `CSS: ${cssHref}\n` : ''),
+);
+
+console.log(`Packed ${target} mini-game -> ${outDir}`);

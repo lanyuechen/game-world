@@ -1,0 +1,11 @@
+{
+  "adEnabled": true,
+  "visibleLayerWindow": 3,
+  "ghostLayerEnabled": true,
+  "ghostLayerOpacity": 0.85,
+  "topOpacity": 1,
+  "underOpacity": 0.42,
+  "extraBufferCap": 8,
+  "bucketSize": 3,
+  "defaultBufferSlots": 5
+}

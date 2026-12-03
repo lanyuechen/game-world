@@ -1,0 +1,85 @@
+import { getPlatform } from '../platform';
+import type { PropKind } from '../types';
+
+const KEY = 'crayon_screw_save_v1';
+
+export interface SaveData {
+  unlocked: number;
+  cleared: number[];
+  stars: Record<string, number>;
+  /** @deprecated migrated into musicMuted + sfxMuted */
+  mute?: boolean;
+  musicMuted: boolean;
+  sfxMuted: boolean;
+  privacyAccepted: boolean;
+  /** Inventory for play props. */
+  props: Record<PropKind, number>;
+}
+
+const defaultProps = (): Record<PropKind, number> => ({
+  hole: 1,
+  clear: 1,
+  shuffle: 1,
+});
+
+const defaultSave = (): SaveData => ({
+  unlocked: 1,
+  cleared: [],
+  stars: {},
+  musicMuted: false,
+  sfxMuted: false,
+  privacyAccepted: false,
+  props: defaultProps(),
+});
+
+export function loadSave(): SaveData {
+  const raw = getPlatform().storage.get(KEY);
+  if (!raw) return defaultSave();
+  try {
+    const parsed = JSON.parse(raw) as Partial<SaveData>;
+    const base = { ...defaultSave(), ...parsed };
+    base.props = { ...defaultProps(), ...(parsed.props ?? {}) };
+    // Migrate legacy single mute flag once.
+    if (parsed.mute != null && parsed.musicMuted == null && parsed.sfxMuted == null) {
+      base.musicMuted = !!parsed.mute;
+      base.sfxMuted = !!parsed.mute;
+    }
+    return base;
+  } catch {
+    return defaultSave();
+  }
+}
+
+export function writeSave(data: SaveData) {
+  getPlatform().storage.set(KEY, JSON.stringify(data));
+}
+
+export function markLevelCleared(levelIndex: number, stars = 1) {
+  const s = loadSave();
+  if (!s.cleared.includes(levelIndex)) s.cleared.push(levelIndex);
+  s.stars[String(levelIndex)] = Math.max(s.stars[String(levelIndex)] ?? 0, stars);
+  s.unlocked = Math.max(s.unlocked, levelIndex + 1);
+  writeSave(s);
+  return s;
+}
+
+export function getPropCount(kind: PropKind): number {
+  return Math.max(0, loadSave().props[kind] ?? 0);
+}
+
+/** Spend one prop if available. */
+export function tryConsumeProp(kind: PropKind): boolean {
+  const s = loadSave();
+  const n = s.props[kind] ?? 0;
+  if (n <= 0) return false;
+  s.props[kind] = n - 1;
+  writeSave(s);
+  return true;
+}
+
+export function grantProp(kind: PropKind, amount = 1): number {
+  const s = loadSave();
+  s.props[kind] = Math.max(0, (s.props[kind] ?? 0) + amount);
+  writeSave(s);
+  return s.props[kind];
+}
