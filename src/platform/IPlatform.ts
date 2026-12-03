@@ -2,6 +2,20 @@ import type { GameCanvas } from './canvas';
 
 export type RewardedResult = 'rewarded' | 'closed' | 'failed';
 
+/** Douyin 侧边栏复访 (optional — only Douyin implements). */
+export type SidebarRevisitApi = {
+  /** Host supports navigateToScene('sidebar'). */
+  isSupported(): boolean;
+  /** Refresh via tt.checkScene; resolves to isExist. */
+  checkSupport(): Promise<boolean>;
+  /** Latest onShow is from homepage sidebar_card. */
+  isFromSidebar(): boolean;
+  /** Jump to Douyin homepage sidebar. */
+  navigateToSidebar(): Promise<boolean>;
+  /** Listen for subsequent onShow (after early install). */
+  onShow(cb: () => void): () => void;
+};
+
 export interface IPlatform {
   name: 'browser' | 'wechat' | 'douyin';
   storage: {
@@ -21,6 +35,8 @@ export interface IPlatform {
     canvas: GameCanvas,
     handler: (clientX: number, clientY: number) => void,
   ): () => void;
+  /** Present on Douyin when 侧边栏复访 is wired. */
+  sidebar?: SidebarRevisitApi;
 }
 
 declare const wx: any;

@@ -4,6 +4,7 @@ import {
   INK,
   drawBroomIcon,
   drawCrayonText,
+  drawGiftIcon,
   drawLockIcon,
   drawMusicNoteIcon,
   drawPaperBackground,
@@ -51,8 +52,10 @@ import {
 import { getLevel, levelCount } from '../game/LevelCatalog';
 import { GameSession } from '../game/GameSession';
 import {
+  claimSidebarGift,
   getPropCount,
   grantProp,
+  hasClaimedSidebarToday,
   loadSave,
   markLevelCleared,
   tryConsumeProp,
@@ -98,7 +101,13 @@ type Button = {
   onClick: () => void;
 };
 
-type DialogId = 'settings' | 'pause' | 'propConfirm' | 'propOffer' | 'fail';
+type DialogId =
+  | 'settings'
+  | 'pause'
+  | 'propConfirm'
+  | 'propOffer'
+  | 'fail'
+  | 'sidebar';
 
 type DialogState = {
   id: DialogId;
@@ -135,6 +144,10 @@ export class GameApp {
   private btnPulse = new Map<string, number>();
   /** Elapsed intro time; `null` when play UI has finished falling in. */
   private playIntroT: number | null = null;
+  /** Douyin: host supports sidebar jump (tt.checkScene). */
+  private sidebarSupported = false;
+  /** Open claim dialog once when returning from sidebar. */
+  private pendingSidebarDialog = false;
 
   constructor(canvas: GameCanvas) {
     this.canvas = canvas;
@@ -153,6 +166,23 @@ export class GameApp {
     if (!save.privacyAccepted) {
       // soft gate: still allow home, privacy in settings
     }
+
+    void this.initSidebarRevisit();
+  }
+
+  private async initSidebarRevisit() {
+    const api = getPlatform().sidebar;
+    if (!api) return;
+    this.sidebarSupported = await api.checkSupport();
+    if (api.isFromSidebar() && !hasClaimedSidebarToday()) {
+      this.pendingSidebarDialog = true;
+    }
+    api.onShow(() => {
+      if (api.isFromSidebar() && !hasClaimedSidebarToday()) {
+        this.pendingSidebarDialog = true;
+      }
+    });
+    track('sidebar_support', { supported: this.sidebarSupported });
   }
 
   resize() {
@@ -475,6 +505,16 @@ export class GameApp {
   }
 
   update(dt: number) {
+    if (
+      this.pendingSidebarDialog &&
+      this.sidebarSupported &&
+      this.screen === 'home' &&
+      !this.dialog &&
+      !hasClaimedSidebarToday()
+    ) {
+      this.pendingSidebarDialog = false;
+      this.openDialog('sidebar');
+    }
     if (this.toastT > 0) {
       this.toastT -= dt;
       if (this.toastT <= 0) this.toast = null;
@@ -548,6 +588,9 @@ export class GameApp {
       if (this.dialog?.id === 'settings') {
         this.buttons = [];
         this.drawSettingsOverlay();
+      } else if (this.dialog?.id === 'sidebar') {
+        this.buttons = [];
+        this.drawSidebarOverlay();
       }
     } else if (this.screen === 'levels') this.drawLevels(safeTop);
     else if (this.screen === 'play') {
@@ -661,8 +704,42 @@ export class GameApp {
   }
 
   drawHome(top: number) {
-    drawCrayonText(this.ctx, '吃饭睡觉打螺丝', VIEW_W / 2, 180 + top * 0.2, { size: 54 });
-    drawCrayonText(this.ctx, '测试版，一切免费', VIEW_W / 2, 250, { size: 26, color: '#6B4E32' });
+    const ctx = this.ctx;
+    drawCrayonText(ctx, '吃饭睡觉打螺丝', VIEW_W / 2, 180 + top * 0.2, { size: 54 });
+    drawCrayonText(ctx, '测试版，一切免费', VIEW_W / 2, 250, { size: 26, color: '#6B4E32' });
+
+    if (this.sidebarSupported) {
+      const d = LAYOUT.cornerBtnR * 2;
+      const gx = VIEW_W - LAYOUT.sidePad - d;
+      const gy = top + LAYOUT.topRowPad;
+      const claimed = hasClaimedSidebarToday();
+      this.withBtnJuice('sidebar_gift', gx, gy, d, d, () => {
+        ctx.save();
+        if (claimed) ctx.globalAlpha *= 0.55;
+        drawSpriteAt(ctx, circleBtnSprite(d, 'sidebar_gift'), gx, gy);
+        drawGiftIcon(ctx, gx + d / 2, gy + d / 2 + 1, 28);
+        ctx.restore();
+      });
+      this.buttons.push({
+        id: 'sidebar_gift',
+        x: gx,
+        y: gy,
+        w: d,
+        h: d,
+        label: '',
+        onClick: () => {
+          if (claimed) {
+            this.showToast('今日礼包已领取');
+            return;
+          }
+          this.openDialog('sidebar');
+          track('sidebar_entry_tap', {
+            fromSidebar: !!getPlatform().sidebar?.isFromSidebar(),
+          });
+        },
+      });
+    }
+
     this.addBtn({
       id: 'play',
       x: VIEW_W / 2 - 140,
@@ -695,6 +772,96 @@ export class GameApp {
         this.openDialog('settings');
       },
     });
+  }
+
+  /** Douyin sidebar revisit gift: guide jump or claim. */
+  drawSidebarOverlay() {
+    const fromSidebar = !!getPlatform().sidebar?.isFromSidebar();
+    const claimed = hasClaimedSidebarToday();
+    const canClaim = fromSidebar && !claimed;
+    const panelH = canClaim ? 420 : 460;
+    const panelY = Math.max(160, (VIEW_H - panelH) / 2 - 20);
+
+    this.dialogShell(
+      {
+        w: 540,
+        h: panelH,
+        y: panelY,
+        title: '侧边栏礼包',
+        dismissible: true,
+      },
+      (panel) => {
+        const cx = panel.x + panel.w / 2;
+        if (canClaim) {
+          drawCrayonText(this.ctx, '欢迎从侧边栏回来！', cx, panel.y + 130, {
+            size: 26,
+            color: '#6B4E32',
+          });
+          drawCrayonText(this.ctx, '今日礼包：加孔 / 清空 / 打乱 各×1', cx, panel.y + 180, {
+            size: 24,
+            color: '#8B2E22',
+          });
+          this.addBtn(
+            {
+              id: 'sidebar_claim',
+              x: cx - 130,
+              y: panel.y + panel.h - 120,
+              w: 260,
+              h: 72,
+              label: '领取奖励',
+              onClick: () => {
+                if (!getPlatform().sidebar?.isFromSidebar()) {
+                  this.showToast('请从侧边栏进入后再领');
+                  return;
+                }
+                if (!claimSidebarGift()) {
+                  this.showToast('今日礼包已领取');
+                  this.closeDialog();
+                  return;
+                }
+                track('sidebar_claim', {});
+                sfxClear();
+                this.showToast('礼包已到账');
+                this.closeDialog();
+              },
+            },
+            { fill: '#F4C96A' },
+          );
+        } else {
+          drawCrayonText(this.ctx, '① 点击下方按钮打开侧边栏', cx, panel.y + 128, {
+            size: 24,
+            color: '#6B4E32',
+          });
+          drawCrayonText(this.ctx, '② 在侧边栏点本游戏图标回来', cx, panel.y + 172, {
+            size: 24,
+            color: '#6B4E32',
+          });
+          drawCrayonText(this.ctx, '③ 回来后领取每日道具礼包', cx, panel.y + 216, {
+            size: 24,
+            color: '#6B4E32',
+          });
+          this.addBtn(
+            {
+              id: 'sidebar_go',
+              x: cx - 140,
+              y: panel.y + panel.h - 120,
+              w: 280,
+              h: 72,
+              label: '去侧边栏',
+              onClick: () => {
+                track('sidebar_navigate', {});
+                this.closeDialog(() => {
+                  void getPlatform().sidebar?.navigateToSidebar().then((ok) => {
+                    if (!ok) this.showToast('暂无法打开侧边栏');
+                  });
+                });
+              },
+            },
+            { fill: '#F4C96A' },
+          );
+        }
+      },
+    );
   }
 
   /** Shared music/sfx settings dialog. */

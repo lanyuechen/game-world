@@ -78,6 +78,28 @@ const adapterSrc = `/** Minimal runtime shims for Canvas2D mini-games (WeChat / 
     };
   }
 
+  // Douyin 侧边栏复访：必须在 game-bundle 之前同步监听 onShow，否则侧边栏热启动收不到参数。
+  if (g.tt && typeof g.tt.onShow === 'function' && !g.__sidebarShowInstalled) {
+    g.__sidebarShowInstalled = true;
+    g.__ttLastShow = g.__ttLastShow || null;
+    g.__ttShowListeners = g.__ttShowListeners || [];
+    try {
+      if (typeof g.tt.getEnterOptionsSync === 'function') {
+        g.__ttLastShow = g.tt.getEnterOptionsSync();
+      } else if (typeof g.tt.getLaunchOptionsSync === 'function') {
+        g.__ttLastShow = g.tt.getLaunchOptionsSync();
+      }
+    } catch (e) {}
+    g.tt.onShow(function (res) {
+      g.__ttLastShow = res;
+      var cbs = g.__ttShowListeners;
+      if (!cbs) return;
+      for (var i = 0; i < cbs.length; i++) {
+        try { cbs[i](res); } catch (err) {}
+      }
+    });
+  }
+
   console.log('[吃饭睡觉打螺丝] ${target} adapter ready');
 })();
 `;
@@ -121,13 +143,22 @@ if (target === 'wechat') {
     path.join(outDir, 'game.json'),
     JSON.stringify({ deviceOrientation: 'portrait', showStatusBar: false }, null, 2),
   );
+  // TMA upload packer reads setting.es6 — missing `setting` throws TypeError.
   fs.writeFileSync(
     path.join(outDir, 'project.config.json'),
     JSON.stringify(
       {
+        description: '吃饭睡觉打螺丝',
         appid: preservedDouyinAppId || 'ttREPLACE_APPID',
         projectname: '吃饭睡觉打螺丝',
         compileType: 'game',
+        setting: {
+          urlCheck: false,
+          es6: true,
+          postcss: true,
+          minified: true,
+        },
+        packOptions: { ignore: [], include: [] },
       },
       null,
       2,

@@ -747,6 +747,46 @@ export function drawSpeakerIcon(
   ctx.restore();
 }
 
+/** Gift box icon for Douyin sidebar revisit entry. */
+export function drawGiftIcon(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size = 26,
+  color = INK,
+) {
+  const s = size;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = Math.max(2, s * 0.1);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  // Box
+  const bw = s * 0.72;
+  const bh = s * 0.48;
+  const bx = x - bw / 2;
+  const by = y - bh * 0.15;
+  ctx.strokeRect(bx, by, bw, bh);
+  // Lid
+  const lw = bw * 1.12;
+  const lh = s * 0.16;
+  ctx.strokeRect(x - lw / 2, by - lh * 0.85, lw, lh);
+  // Ribbon vertical + horizontal
+  ctx.beginPath();
+  ctx.moveTo(x, by - lh * 0.85);
+  ctx.lineTo(x, by + bh);
+  ctx.moveTo(bx, by + bh * 0.45);
+  ctx.lineTo(bx + bw, by + bh * 0.45);
+  ctx.stroke();
+  // Bow
+  ctx.beginPath();
+  ctx.ellipse(x - s * 0.14, by - lh * 1.15, s * 0.12, s * 0.08, -0.4, 0, Math.PI * 2);
+  ctx.ellipse(x + s * 0.14, by - lh * 1.15, s * 0.12, s * 0.08, 0.4, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
 /** Gear / settings icon. */
 export function drawGearIcon(
   ctx: CanvasRenderingContext2D,

@@ -1,11 +1,37 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, RewardedResult } from './IPlatform';
+import type { IPlatform, RewardedResult, SidebarRevisitApi } from './IPlatform';
+import {
+  checkSidebarScene,
+  getLastShowOptions,
+  installDouyinShowListener,
+  isSidebarShow,
+  navigateToSidebarScene,
+  onDouyinShow,
+} from './sidebarRevisit';
 
 declare const tt: any;
 
 export class DouyinPlatform implements IPlatform {
   name = 'douyin' as const;
   private rewarded: any = null;
+  private sidebarExist = false;
+
+  sidebar: SidebarRevisitApi = {
+    isSupported: () => this.sidebarExist,
+    checkSupport: async () => {
+      this.sidebarExist = await checkSidebarScene();
+      return this.sidebarExist;
+    },
+    isFromSidebar: () => isSidebarShow(getLastShowOptions()),
+    navigateToSidebar: () => navigateToSidebarScene(),
+    onShow: (cb) => onDouyinShow(() => cb()),
+  };
+
+  constructor() {
+    // Reinforce early adapter install; no-op if already hooked in game.js.
+    installDouyinShowListener();
+    void this.sidebar.checkSupport();
+  }
 
   storage = {
     get(key: string) {

@@ -14,6 +14,8 @@ export interface SaveData {
   privacyAccepted: boolean;
   /** Inventory for play props. */
   props: Record<PropKind, number>;
+  /** Local YYYY-MM-DD when Douyin sidebar gift was claimed. */
+  sidebarClaimDay: string;
 }
 
 const defaultProps = (): Record<PropKind, number> => ({
@@ -30,7 +32,32 @@ const defaultSave = (): SaveData => ({
   sfxMuted: false,
   privacyAccepted: false,
   props: defaultProps(),
+  sidebarClaimDay: '',
 });
+
+export function localDayKey(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function hasClaimedSidebarToday(): boolean {
+  return loadSave().sidebarClaimDay === localDayKey();
+}
+
+/** Grant daily sidebar gift (one of each prop). */
+export function claimSidebarGift(): boolean {
+  const s = loadSave();
+  const day = localDayKey();
+  if (s.sidebarClaimDay === day) return false;
+  s.sidebarClaimDay = day;
+  s.props.hole = Math.max(0, (s.props.hole ?? 0) + 1);
+  s.props.clear = Math.max(0, (s.props.clear ?? 0) + 1);
+  s.props.shuffle = Math.max(0, (s.props.shuffle ?? 0) + 1);
+  writeSave(s);
+  return true;
+}
 
 export function loadSave(): SaveData {
   const raw = getPlatform().storage.get(KEY);

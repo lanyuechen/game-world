@@ -20,12 +20,23 @@ npm run build:douyin
 
 浏览器完整试玩：`npm run dev`。
 
-## 3. 审核要点
+## 3. 侧边栏复访（必接）
 
+首页右上角「礼包」入口（宿主 `tt.checkScene({ scene: 'sidebar' })` 为 true 时展示）：
+
+1. 非侧边栏进入 → 引导文案 +「去侧边栏」调用 `tt.navigateToScene`
+2. 从首页侧边栏进入（`launch_from=homepage` + `location=sidebar_card`）→「领取奖励」
+3. 每日一次，奖励：加孔 / 清空 / 打乱各 +1
+
+`game.js` 里 `web-adapter.js` 会在加载玩法包之前同步 `tt.onShow`；真机请按开放平台「开发者模式」从侧边栏测完整链路。
+
+## 4. 审核要点
+
+- 侧边栏复访礼包可走通（必接）
 - 广告点：加暂存 / 提示 / 双倍；失败可重开
 - 合规页齐全
 - 玩法完整可通关
 
-## 4. 提交
+## 5. 提交
 
 开发者工具上传并提交审核。
