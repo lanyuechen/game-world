@@ -13,8 +13,8 @@ export type DialogShellOptions = {
   /** Panel size. */
   w: number;
   h: number;
-  /** Panel top Y (horizontally centered). */
-  y: number;
+  /** Panel top Y; omit to vertically center in viewH. */
+  y?: number;
   title?: string;
   titleSize?: number;
   /** Title baseline offset from panel top. */
@@ -55,7 +55,7 @@ export function withDialogShell(
   const m = dialogMotion(phase, t);
   const panel: DialogRect = {
     x: (viewW - w) / 2,
-    y,
+    y: y ?? Math.round((viewH - h) / 2),
     w,
     h,
   };

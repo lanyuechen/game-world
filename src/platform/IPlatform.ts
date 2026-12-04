@@ -16,6 +16,14 @@ export type SidebarRevisitApi = {
   onShow(cb: () => void): () => void;
 };
 
+export type PointerPhase = 'down' | 'move' | 'up';
+
+export type PointerHandler = (ev: {
+  phase: PointerPhase;
+  clientX: number;
+  clientY: number;
+}) => void;
+
 export interface IPlatform {
   name: 'browser' | 'wechat' | 'douyin';
   storage: {
@@ -35,6 +43,11 @@ export interface IPlatform {
     canvas: GameCanvas,
     handler: (clientX: number, clientY: number) => void,
   ): () => void;
+  /**
+   * Pointer/touch stream for drag gestures (volume sliders, etc.).
+   * Defaults can fall back to onTap-only if a platform omits this.
+   */
+  onPointer?(canvas: GameCanvas, handler: PointerHandler): () => void;
   /** Present on Douyin when 侧边栏复访 is wired. */
   sidebar?: SidebarRevisitApi;
 }

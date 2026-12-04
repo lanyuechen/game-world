@@ -1,5 +1,5 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, RewardedResult } from './IPlatform';
+import type { IPlatform, PointerHandler, RewardedResult } from './IPlatform';
 
 export class BrowserPlatform implements IPlatform {
   name = 'browser' as const;
@@ -22,8 +22,8 @@ export class BrowserPlatform implements IPlatform {
   };
 
   async showRewarded(_adUnitId: string): Promise<RewardedResult> {
-    const ok = window.confirm('【模拟激励视频】观看完成并获得奖励？\n确定=发奖，取消=中途关闭');
-    return ok ? 'rewarded' : 'closed';
+    // Web / no real ads: skip straight to rewarded.
+    return 'rewarded';
   }
 
   vibrate(ms = 20) {
@@ -43,11 +43,39 @@ export class BrowserPlatform implements IPlatform {
   }
 
   onTap(canvas: GameCanvas, handler: (clientX: number, clientY: number) => void) {
-    const onPointer = (e: PointerEvent) => {
+    return this.onPointer(canvas, (ev) => {
+      if (ev.phase === 'down') handler(ev.clientX, ev.clientY);
+    });
+  }
+
+  onPointer(canvas: GameCanvas, handler: PointerHandler) {
+    const down = (e: PointerEvent) => {
       e.preventDefault();
-      handler(e.clientX, e.clientY);
+      try {
+        (canvas as HTMLCanvasElement).setPointerCapture?.(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      handler({ phase: 'down', clientX: e.clientX, clientY: e.clientY });
     };
-    canvas.addEventListener?.('pointerdown', onPointer as EventListener);
-    return () => canvas.removeEventListener?.('pointerdown', onPointer as EventListener);
+    const move = (e: PointerEvent) => {
+      if (e.buttons === 0 && e.pointerType === 'mouse') return;
+      e.preventDefault();
+      handler({ phase: 'move', clientX: e.clientX, clientY: e.clientY });
+    };
+    const up = (e: PointerEvent) => {
+      e.preventDefault();
+      handler({ phase: 'up', clientX: e.clientX, clientY: e.clientY });
+    };
+    canvas.addEventListener?.('pointerdown', down as EventListener);
+    canvas.addEventListener?.('pointermove', move as EventListener);
+    canvas.addEventListener?.('pointerup', up as EventListener);
+    canvas.addEventListener?.('pointercancel', up as EventListener);
+    return () => {
+      canvas.removeEventListener?.('pointerdown', down as EventListener);
+      canvas.removeEventListener?.('pointermove', move as EventListener);
+      canvas.removeEventListener?.('pointerup', up as EventListener);
+      canvas.removeEventListener?.('pointercancel', up as EventListener);
+    };
   }
 }

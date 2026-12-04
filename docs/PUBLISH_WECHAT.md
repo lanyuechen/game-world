@@ -16,6 +16,14 @@ npm run build:wechat
 
 用微信开发者工具导入 `dist/wechat`。
 
+本地改代码自动同步到小游戏包（开发者工具导入 `dist/wechat` 后保持打开）：
+
+```bash
+npm run dev:wechat
+```
+
+抖音同理：`npm run dev:douyin`；两端一起：`npm run dev:minigame`。
+
 > 当前主可玩包为浏览器 Canvas 构建（`npm run dev` / `dist/web`）。微信包提供工程骨架与入口；正式提审建议接入官方 web adapter 或将引导逻辑改为小游戏原生 canvas 引导（同一套 `src` 逻辑可复用）。
 
 ## 3. 审核清单

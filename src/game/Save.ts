@@ -9,8 +9,14 @@ export interface SaveData {
   stars: Record<string, number>;
   /** @deprecated migrated into musicMuted + sfxMuted */
   mute?: boolean;
+  /** @deprecated derived from musicVolume <= 0 */
   musicMuted: boolean;
+  /** @deprecated derived from sfxVolume <= 0 */
   sfxMuted: boolean;
+  /** 0..1 music level; 0 = off. Default 0.5. */
+  musicVolume: number;
+  /** 0..1 sfx level; 0 = off. Default 0.5. */
+  sfxVolume: number;
   privacyAccepted: boolean;
   /** Inventory for play props. */
   props: Record<PropKind, number>;
@@ -30,10 +36,16 @@ const defaultSave = (): SaveData => ({
   stars: {},
   musicMuted: false,
   sfxMuted: false,
+  musicVolume: 0.5,
+  sfxVolume: 0.5,
   privacyAccepted: false,
   props: defaultProps(),
   sidebarClaimDay: '',
 });
+
+function clamp01(v: number) {
+  return Math.max(0, Math.min(1, v));
+}
 
 export function localDayKey(d = new Date()): string {
   const y = d.getFullYear();
@@ -71,6 +83,19 @@ export function loadSave(): SaveData {
       base.musicMuted = !!parsed.mute;
       base.sfxMuted = !!parsed.mute;
     }
+    // Migrate mute toggles → volume sliders (default 50%, muted → 0).
+    if (parsed.musicVolume == null) {
+      base.musicVolume = base.musicMuted ? 0 : 0.5;
+    } else {
+      base.musicVolume = clamp01(parsed.musicVolume);
+    }
+    if (parsed.sfxVolume == null) {
+      base.sfxVolume = base.sfxMuted ? 0 : 0.5;
+    } else {
+      base.sfxVolume = clamp01(parsed.sfxVolume);
+    }
+    base.musicMuted = base.musicVolume <= 0;
+    base.sfxMuted = base.sfxVolume <= 0;
     return base;
   } catch {
     return defaultSave();

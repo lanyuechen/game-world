@@ -33,7 +33,6 @@ import {
   propBadgeSprite,
   propBtnSprite,
   screwSprite,
-  toggleChipSprite,
   uiBtnSprite,
 } from '../crayon/sprites';
 import { withDialogShell } from '../ui/dialogShell';
@@ -65,14 +64,20 @@ import { showRewarded } from '../iaa/Ads';
 import { getPlatform } from '../platform';
 import type { GameCanvas } from '../platform/canvas';
 import {
-  isMusicMuted,
-  isSfxMuted,
+  getMusicVolume,
+  getSfxVolume,
+  setMusicVolume,
+  setSfxVolume,
   sfxClear,
   sfxFail,
+  sfxIntroLand,
+  sfxIntroWhoosh,
   sfxTap,
+  sfxUi,
   sfxWin,
-  toggleMusicMuted,
-  toggleSfxMuted,
+  isBgmPlaying,
+  startHomeBgm,
+  unlockAudio,
 } from '../audio/Audio';
 import { track } from '../analytics/track';
 import type { AdPlacement, PropKind, ScreenId } from '../types';
@@ -99,6 +104,8 @@ type Button = {
   h: number;
   label: string;
   onClick: () => void;
+  /** Optional: volume/slider hit with local X (design coords). */
+  onHitX?: (localX: number) => void;
 };
 
 type DialogId =
@@ -144,6 +151,17 @@ export class GameApp {
   private btnPulse = new Map<string, number>();
   /** Elapsed intro time; `null` when play UI has finished falling in. */
   private playIntroT: number | null = null;
+  /** How many intro-land SFX beats have already played this fall-in. */
+  private introLandIdx = 0;
+  /** Staggered land times (seconds) matching the intro wave. */
+  private static readonly INTRO_LAND_BEATS = [0.14, 0.28, 0.42, 0.56, 0.7, 0.84];
+  /** Home-screen BGM autoplay retry accumulator. */
+  private homeBgmRetryT = 0;
+  /** Active volume-slider drag (survives button rebuild each frame). */
+  private sliderDrag: {
+    id: string;
+    onHitX: (localX: number) => void;
+  } | null = null;
   /** Douyin: host supports sidebar jump (tt.checkScene). */
   private sidebarSupported = false;
   /** Open claim dialog once when returning from sidebar. */
@@ -159,7 +177,13 @@ export class GameApp {
     if (platform.name === 'browser' && typeof window !== 'undefined') {
       window.addEventListener('resize', () => this.resize());
     }
-    platform.onTap(canvas, (clientX, clientY) => this.onPointer(clientX, clientY));
+    if (platform.onPointer) {
+      platform.onPointer(canvas, (ev) => this.onPointerPhase(ev.phase, ev.clientX, ev.clientY));
+    } else {
+      platform.onTap(canvas, (clientX, clientY) =>
+        this.onPointerPhase('down', clientX, clientY),
+      );
+    }
     track('app_open', { platform: platform.name });
 
     const save = loadSave();
@@ -233,6 +257,11 @@ export class GameApp {
     return getPlatform().getSafeArea().top / Math.max(0.001, this.scale);
   }
 
+  /** Safe-area bottom in design pixels. */
+  private designSafeBottom() {
+    return getPlatform().getSafeArea().bottom / Math.max(0.001, this.scale);
+  }
+
   toLocal(clientX: number, clientY: number) {
     if (getPlatform().name === 'browser' && typeof this.canvas.getBoundingClientRect === 'function') {
       const rect = this.canvas.getBoundingClientRect();
@@ -249,12 +278,35 @@ export class GameApp {
     };
   }
 
-  onPointer(clientX: number, clientY: number) {
+  onPointerPhase(phase: 'down' | 'move' | 'up', clientX: number, clientY: number) {
     const { x, y } = this.toLocal(clientX, clientY);
+
+    if (phase === 'move') {
+      if (this.sliderDrag) this.sliderDrag.onHitX(x);
+      return;
+    }
+
+    if (phase === 'up') {
+      if (this.sliderDrag) {
+        if (this.sliderDrag.id === 'vol_sfx' && getSfxVolume() > 0) sfxTap();
+        this.sliderDrag = null;
+      }
+      return;
+    }
+
+    // phase === 'down'
+    unlockAudio();
     for (let i = this.buttons.length - 1; i >= 0; i--) {
       const b = this.buttons[i];
       if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
         this.triggerBtnPulse(b.id);
+        if (b.onHitX) {
+          this.sliderDrag = { id: b.id, onHitX: b.onHitX };
+          b.onHitX(x);
+          getPlatform().vibrate(12);
+          return;
+        }
+        sfxUi();
         getPlatform().vibrate(12);
         b.onClick();
         return;
@@ -271,12 +323,13 @@ export class GameApp {
       }
       return; // absorb clicks on empty panel chrome
     }
-    // Gameplay input only while actively playing (overlays / intro block the board).
+    // Gameplay input only while actively playing (overlays / intro / shuffle block the board).
     if (
       this.screen === 'play' &&
       this.session?.status === 'playing' &&
       !this.dialog &&
-      this.playIntroT == null
+      this.playIntroT == null &&
+      !this.session.isShuffling()
     ) {
       const locked = this.session.lockedBinAt(x, y);
       if (locked != null) {
@@ -355,7 +408,8 @@ export class GameApp {
     opts: {
       w: number;
       h: number;
-      y: number;
+      /** Omit to vertically center the panel. */
+      y?: number;
       title?: string;
       titleSize?: number;
       titleY?: number;
@@ -398,6 +452,9 @@ export class GameApp {
     this.clearDialog();
     this.doubleRewardAvailable = true;
     this.playIntroT = 0;
+    this.introLandIdx = 0;
+    unlockAudio();
+    sfxIntroWhoosh();
     this.warmPlaySprites();
     track('level_start', { index });
   }
@@ -501,10 +558,21 @@ export class GameApp {
   };
 
   start() {
+    // Entering the app lands on home — kick BGM immediately (mini-games OK;
+    // browser may still need a tap if autoplay is blocked).
+    startHomeBgm();
     requestAnimationFrame(this.frame);
   }
 
   update(dt: number) {
+    if (this.screen === 'home' && !isBgmPlaying()) {
+      // Retry quietly while sitting on home until playback actually starts.
+      this.homeBgmRetryT += dt;
+      if (this.homeBgmRetryT >= 0.8) {
+        this.homeBgmRetryT = 0;
+        startHomeBgm();
+      }
+    }
     if (
       this.pendingSidebarDialog &&
       this.sidebarSupported &&
@@ -545,6 +613,14 @@ export class GameApp {
     }
     if (this.playIntroT != null) {
       this.playIntroT += dt;
+      const beats = GameApp.INTRO_LAND_BEATS;
+      while (
+        this.introLandIdx < beats.length &&
+        this.playIntroT >= beats[this.introLandIdx]
+      ) {
+        sfxIntroLand(this.introLandIdx);
+        this.introLandIdx += 1;
+      }
       const maxDelay = INTRO_WAVE_Y + INTRO_WAVE_X;
       if (this.playIntroT > maxDelay + INTRO_FALL + 0.08) {
         this.playIntroT = null;
@@ -560,8 +636,6 @@ export class GameApp {
         this.screen = 'result';
       } else if (prev !== 'lost' && this.session.status === 'lost') {
         this.enterFailIfLost();
-      } else if (this.session.shake > 5) {
-        // clear sfx when bin completes roughly
       }
     }
   }
@@ -705,12 +779,39 @@ export class GameApp {
 
   drawHome(top: number) {
     const ctx = this.ctx;
-    drawCrayonText(ctx, '吃饭睡觉打螺丝', VIEW_W / 2, 180 + top * 0.2, { size: 54 });
-    drawCrayonText(ctx, '测试版，一切免费', VIEW_W / 2, 250, { size: 26, color: '#6B4E32' });
+    const bottom = this.designSafeBottom();
+    const titleSize = 54;
+    const subSize = 26;
+    const btnW = 280;
+    const btnH = 76;
+    const btnGap = 24;
+    const titleToSub = 58;
+    const subToBtn = 64;
+
+    // Title → last button as one block; pin its midpoint to the screen midpoint.
+    const titleHalf = titleSize * 0.5;
+    const blockH = titleHalf + titleToSub + subSize * 0.5 + subToBtn + btnH * 3 + btnGap * 2;
+    // Use full canvas center (not safe-only) so it doesn't sit optically high on tall phones.
+    const midY = VIEW_H * 0.5;
+    let titleY = midY - blockH / 2 + titleHalf;
+    // Keep the block inside the safe area if the screen is very short.
+    const minTitleY = top + titleHalf + 8;
+    const maxTitleY =
+      VIEW_H - bottom - (blockH - titleHalf) - 8;
+    titleY = Math.max(minTitleY, Math.min(maxTitleY, titleY));
+    const subY = titleY + titleToSub;
+    const playY = subY + subSize * 0.5 + subToBtn;
+    const btnX = VIEW_W / 2 - btnW / 2;
+
+    drawCrayonText(ctx, '吃饭睡觉打螺丝', VIEW_W / 2, titleY, { size: titleSize });
+    drawCrayonText(ctx, '测试版，一切免费', VIEW_W / 2, subY, {
+      size: subSize,
+      color: '#6B4E32',
+    });
 
     if (this.sidebarSupported) {
       const d = LAYOUT.cornerBtnR * 2;
-      const gx = VIEW_W - LAYOUT.sidePad - d;
+      const gx = LAYOUT.sidePad;
       const gy = top + LAYOUT.topRowPad;
       const claimed = hasClaimedSidebarToday();
       this.withBtnJuice('sidebar_gift', gx, gy, d, d, () => {
@@ -742,19 +843,19 @@ export class GameApp {
 
     this.addBtn({
       id: 'play',
-      x: VIEW_W / 2 - 140,
-      y: 420,
-      w: 280,
-      h: 76,
+      x: btnX,
+      y: playY,
+      w: btnW,
+      h: btnH,
       label: '开始游戏',
       onClick: () => this.startLevel(Math.min(loadSave().unlocked, levelCount())),
     });
     this.addBtn({
       id: 'levels',
-      x: VIEW_W / 2 - 140,
-      y: 520,
-      w: 280,
-      h: 76,
+      x: btnX,
+      y: playY + btnH + btnGap,
+      w: btnW,
+      h: btnH,
       label: '选择关卡',
       onClick: () => {
         this.clearDialog();
@@ -763,10 +864,10 @@ export class GameApp {
     });
     this.addBtn({
       id: 'settings',
-      x: VIEW_W / 2 - 140,
-      y: 620,
-      w: 280,
-      h: 76,
+      x: btnX,
+      y: playY + 2 * (btnH + btnGap),
+      w: btnW,
+      h: btnH,
       label: '设置',
       onClick: () => {
         this.openDialog('settings');
@@ -780,13 +881,11 @@ export class GameApp {
     const claimed = hasClaimedSidebarToday();
     const canClaim = fromSidebar && !claimed;
     const panelH = canClaim ? 420 : 460;
-    const panelY = Math.max(160, (VIEW_H - panelH) / 2 - 20);
 
     this.dialogShell(
       {
         w: 540,
         h: panelH,
-        y: panelY,
         title: '侧边栏礼包',
         dismissible: true,
       },
@@ -864,74 +963,93 @@ export class GameApp {
     );
   }
 
-  /** Shared music/sfx settings dialog. */
+  /** Draw a crayon volume track; tap / drag sets 0..1 (0 = off). */
+  private drawVolumeSlider(
+    id: string,
+    track: { x: number; y: number; w: number; h: number },
+    volume: number,
+    onChange: (v: number) => void,
+  ) {
+    const ctx = this.ctx;
+    const pad = 4;
+    const pct = Math.round(volume * 100);
+    const fillW = Math.max(0, (track.w - pad * 2) * volume);
+    const fillH = track.h - pad * 2;
+    drawSpriteAt(ctx, progressTrackSprite(track.w, track.h), track.x, track.y);
+    if (fillW > 2) {
+      drawSpriteAt(
+        ctx,
+        progressFillSprite(Math.max(8, fillW), fillH),
+        track.x + pad,
+        track.y + pad,
+      );
+    }
+
+    drawCrayonText(ctx, volume <= 0 ? '关' : `${pct}%`, track.x + track.w / 2, track.y + track.h / 2, {
+      size: 22,
+      color: '#5A4030',
+    });
+    this.buttons.push({
+      id,
+      x: track.x - 8,
+      y: track.y - 12,
+      w: track.w + 16,
+      h: track.h + 24,
+      label: '',
+      onClick: () => {},
+      onHitX: (localX) => {
+        const t = Math.max(0, Math.min(1, (localX - track.x) / track.w));
+        // Snap near ends so 0% / 100% are easy to hit; steps of 5%.
+        const snapped = t < 0.04 ? 0 : t > 0.96 ? 1 : Math.round(t * 20) / 20;
+        onChange(snapped);
+      },
+    });
+  }
+
+  /** Shared music/sfx settings dialog — volume sliders (default 50%). */
   drawSettingsOverlay() {
     const ctx = this.ctx;
     this.dialogShell(
-      { w: 520, h: 400, y: 340, title: '设置', dismissible: true },
+      { w: 560, h: 420, title: '设置', dismissible: true },
       (panel) => {
-        const rowX = panel.x + 48;
-        const chipW = 108;
-        const chipH = 48;
-        const chipX = panel.x + panel.w - 48 - chipW;
+        const labelX = panel.x + 40;
+        const trackX = panel.x + 150;
+        const trackW = panel.w - 190;
+        const trackH = 36;
 
         const musicY = panel.y + 140;
-        const iconCy = musicY + chipH / 2;
-        drawMusicNoteIcon(ctx, rowX + 18, iconCy, 28);
-        drawCrayonText(ctx, '音乐', rowX + 44, iconCy, {
+        drawMusicNoteIcon(ctx, labelX + 14, musicY + trackH / 2, 28);
+        drawCrayonText(ctx, '音乐', labelX + 40, musicY + trackH / 2, {
           size: 28,
           align: 'left',
         });
-        const musicOn = !isMusicMuted();
-        this.withBtnJuice('toggle_music', chipX, musicY, chipW, chipH, () => {
-          drawSpriteAt(ctx, toggleChipSprite(chipW, chipH, musicOn), chipX, musicY);
-          drawCrayonText(ctx, musicOn ? '开' : '关', chipX + chipW / 2, musicY + chipH / 2, {
-            size: 24,
-          });
-        });
-        this.buttons.push({
-          id: 'toggle_music',
-          x: chipX,
-          y: musicY,
-          w: chipW,
-          h: chipH,
-          label: '',
-          onClick: () => {
-            toggleMusicMuted();
+        this.drawVolumeSlider(
+          'vol_music',
+          { x: trackX, y: musicY, w: trackW, h: trackH },
+          getMusicVolume(),
+          (v) => {
+            unlockAudio();
+            setMusicVolume(v);
           },
-        });
+        );
 
-        const sfxY = panel.y + 220;
-        const sfxCy = sfxY + chipH / 2;
-        drawSpeakerIcon(ctx, rowX + 18, sfxCy, 28);
-        drawCrayonText(ctx, '音效', rowX + 44, sfxCy, {
+        const sfxY = panel.y + 230;
+        drawSpeakerIcon(ctx, labelX + 14, sfxY + trackH / 2, 28);
+        drawCrayonText(ctx, '音效', labelX + 40, sfxY + trackH / 2, {
           size: 28,
           align: 'left',
         });
-        const sfxOn = !isSfxMuted();
-        this.withBtnJuice('toggle_sfx', chipX, sfxY, chipW, chipH, () => {
-          drawSpriteAt(ctx, toggleChipSprite(chipW, chipH, sfxOn), chipX, sfxY);
-          drawCrayonText(ctx, sfxOn ? '开' : '关', chipX + chipW / 2, sfxY + chipH / 2, {
-            size: 24,
-          });
-        });
-        this.buttons.push({
-          id: 'toggle_sfx',
-          x: chipX,
-          y: sfxY,
-          w: chipW,
-          h: chipH,
-          label: '',
-          onClick: () => {
-            toggleSfxMuted();
-            if (!isSfxMuted()) sfxTap();
-          },
-        });
+        this.drawVolumeSlider(
+          'vol_sfx',
+          { x: trackX, y: sfxY, w: trackW, h: trackH },
+          getSfxVolume(),
+          (v) => setSfxVolume(v),
+        );
 
         this.addBtn({
           id: 'settings_close',
           x: VIEW_W / 2 - 100,
-          y: panel.y + 300,
+          y: panel.y + 320,
           w: 200,
           h: 64,
           label: '关闭',
@@ -943,7 +1061,7 @@ export class GameApp {
 
   drawPauseOverlay() {
     this.dialogShell(
-      { w: 520, h: 420, y: 320, title: '暂停', dismissible: true },
+      { w: 520, h: 420, title: '暂停', dismissible: true },
       (panel) => {
         this.addBtn({
           id: 'pause_home',
@@ -1344,16 +1462,35 @@ export class GameApp {
           const pos = s.world.screwWorldPos(sc.def.id);
           if (!pos) continue;
           const juice = s.rejectDraw(sc.def.id);
-          drawSprite(
-            ctx,
-            screwSprite(sc.def.color, SCREW_RADIUS, {
-              seed: hashStr(sc.def.id),
-            }),
-            pos.x + juice.ox,
-            pos.y + juice.oy,
-            { alpha, scale: juice.scale },
-          );
-
+          const px = pos.x + juice.ox;
+          const py = pos.y + juice.oy;
+          const seed = hashStr(sc.def.id);
+          const fade = s.shuffleFadeFor(sc.def.id);
+          if (fade) {
+            const ease = fade.t * fade.t * (3 - 2 * fade.t);
+            drawSprite(
+              ctx,
+              screwSprite(fade.from, SCREW_RADIUS, { seed }),
+              px,
+              py,
+              { alpha: alpha * (1 - ease), scale: juice.scale },
+            );
+            drawSprite(
+              ctx,
+              screwSprite(fade.to, SCREW_RADIUS, { seed }),
+              px,
+              py,
+              { alpha: alpha * ease, scale: juice.scale },
+            );
+          } else {
+            drawSprite(
+              ctx,
+              screwSprite(sc.def.color, SCREW_RADIUS, { seed }),
+              px,
+              py,
+              { alpha, scale: juice.scale },
+            );
+          }
         }
       }
     }
@@ -1419,11 +1556,14 @@ export class GameApp {
         label: '打乱',
         drawIcon: (x, y) => drawRefreshIcon(ctx, x, y, 44),
         use: () => {
+          if (s.isShuffling()) {
+            this.showToast('打乱中…');
+            return false;
+          }
           if (!s.shuffleBoardScrews()) {
             this.showToast('暂时无法打乱');
             return false;
           }
-          sfxTap();
           this.showToast('螺丝已打乱');
           return true;
         },
@@ -1518,11 +1658,14 @@ export class GameApp {
       this.showToast('备选已清空');
       return true;
     }
+    if (s.isShuffling()) {
+      this.showToast('打乱中…');
+      return false;
+    }
     if (!s.shuffleBoardScrews()) {
       this.showToast('暂时无法打乱');
       return false;
     }
-    sfxTap();
     this.showToast('螺丝已打乱');
     return true;
   }
@@ -1535,7 +1678,6 @@ export class GameApp {
       {
         w: 560,
         h: 300,
-        y: 400,
         title: '确认使用',
         titleSize: 36,
         titleY: 56,
@@ -1590,7 +1732,6 @@ export class GameApp {
       {
         w: 520,
         h: 280,
-        y: 420,
         title: '道具不足',
         titleSize: 36,
         titleY: 56,
@@ -1686,7 +1827,6 @@ export class GameApp {
       {
         w: 560,
         h: 440,
-        y: 300,
         title: '游戏结束',
         titleSize: 48,
         titleY: 72,

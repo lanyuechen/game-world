@@ -1,5 +1,5 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, RewardedResult } from './IPlatform';
+import type { IPlatform, PointerHandler, RewardedResult } from './IPlatform';
 
 declare const wx: any;
 
@@ -26,17 +26,17 @@ export class WechatPlatform implements IPlatform {
 
   async showRewarded(adUnitId: string): Promise<RewardedResult> {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (r: RewardedResult) => {
+        if (settled) return;
+        settled = true;
+        resolve(r);
+      };
       try {
         if (!this.rewarded) {
           this.rewarded = wx.createRewardedVideoAd({ adUnitId });
-          this.rewarded.onError(() => resolve('failed'));
+          this.rewarded.onError(() => finish('failed'));
         }
-        let settled = false;
-        const finish = (r: RewardedResult) => {
-          if (settled) return;
-          settled = true;
-          resolve(r);
-        };
         this.rewarded.onClose((res: { isEnded?: boolean }) => {
           finish(res?.isEnded ? 'rewarded' : 'closed');
         });
@@ -49,18 +49,13 @@ export class WechatPlatform implements IPlatform {
               .catch(() => finish('failed')),
           );
       } catch {
-        resolve('failed');
+        finish('failed');
       }
     });
   }
 
-  vibrate(ms = 20) {
-    try {
-      if (ms > 30) wx.vibrateLong({});
-      else wx.vibrateShort({ type: 'light' });
-    } catch {
-      /* ignore */
-    }
+  vibrate(_ms = 20) {
+    // WeChat: skip haptic feedback on taps.
   }
 
   getSafeArea() {
@@ -94,19 +89,59 @@ export class WechatPlatform implements IPlatform {
   }
 
   onTap(_canvas: GameCanvas, handler: (clientX: number, clientY: number) => void) {
-    const onTouch = (e: { touches?: Array<{ clientX: number; clientY: number; x?: number; y?: number }> }) => {
+    return this.onPointer(_canvas, (ev) => {
+      if (ev.phase === 'down') handler(ev.clientX, ev.clientY);
+    });
+  }
+
+  onPointer(_canvas: GameCanvas, handler: PointerHandler) {
+    const xy = (e: {
+      touches?: Array<{ clientX: number; clientY: number; x?: number; y?: number }>;
+      changedTouches?: Array<{ clientX: number; clientY: number; x?: number; y?: number }>;
+    }) => {
+      const touch = e.touches?.[0] || e.changedTouches?.[0];
+      if (!touch) return null;
+      return {
+        clientX: touch.clientX ?? touch.x ?? 0,
+        clientY: touch.clientY ?? touch.y ?? 0,
+      };
+    };
+    const onStart = (e: any) => {
       try {
-        const touch = e.touches?.[0];
-        if (!touch) return;
-        handler(touch.clientX ?? touch.x ?? 0, touch.clientY ?? touch.y ?? 0);
+        const p = xy(e);
+        if (!p) return;
+        handler({ phase: 'down', ...p });
       } catch (err) {
-        console.error('[wechat] onTouchStart handler failed', err);
+        console.error('[wechat] onTouchStart failed', err);
       }
     };
-    wx.onTouchStart(onTouch);
+    const onMove = (e: any) => {
+      try {
+        const p = xy(e);
+        if (!p) return;
+        handler({ phase: 'move', ...p });
+      } catch (err) {
+        console.error('[wechat] onTouchMove failed', err);
+      }
+    };
+    const onEnd = (e: any) => {
+      try {
+        const p = xy(e) || { clientX: 0, clientY: 0 };
+        handler({ phase: 'up', ...p });
+      } catch (err) {
+        console.error('[wechat] onTouchEnd failed', err);
+      }
+    };
+    wx.onTouchStart(onStart);
+    wx.onTouchMove(onMove);
+    wx.onTouchEnd(onEnd);
+    wx.onTouchCancel?.(onEnd);
     return () => {
       try {
-        wx.offTouchStart(onTouch);
+        wx.offTouchStart(onStart);
+        wx.offTouchMove(onMove);
+        wx.offTouchEnd(onEnd);
+        wx.offTouchCancel?.(onEnd);
       } catch {
         /* ignore */
       }

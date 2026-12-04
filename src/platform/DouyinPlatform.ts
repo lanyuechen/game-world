@@ -1,5 +1,5 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, RewardedResult, SidebarRevisitApi } from './IPlatform';
+import type { IPlatform, PointerHandler, RewardedResult, SidebarRevisitApi } from './IPlatform';
 import {
   checkSidebarScene,
   getLastShowOptions,
@@ -52,17 +52,17 @@ export class DouyinPlatform implements IPlatform {
 
   async showRewarded(adUnitId: string): Promise<RewardedResult> {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (r: RewardedResult) => {
+        if (settled) return;
+        settled = true;
+        resolve(r);
+      };
       try {
         if (!this.rewarded) {
           this.rewarded = tt.createRewardedVideoAd({ adUnitId });
-          this.rewarded.onError(() => resolve('failed'));
+          this.rewarded.onError(() => finish('failed'));
         }
-        let settled = false;
-        const finish = (r: RewardedResult) => {
-          if (settled) return;
-          settled = true;
-          resolve(r);
-        };
         this.rewarded.onClose((res: { isEnded?: boolean }) => {
           finish(res?.isEnded ? 'rewarded' : 'closed');
         });
@@ -75,7 +75,7 @@ export class DouyinPlatform implements IPlatform {
               .catch(() => finish('failed')),
           );
       } catch {
-        resolve('failed');
+        finish('failed');
       }
     });
   }
@@ -112,19 +112,59 @@ export class DouyinPlatform implements IPlatform {
   }
 
   onTap(_canvas: GameCanvas, handler: (clientX: number, clientY: number) => void) {
-    const onTouch = (e: { touches?: Array<{ clientX: number; clientY: number; x?: number; y?: number }> }) => {
+    return this.onPointer(_canvas, (ev) => {
+      if (ev.phase === 'down') handler(ev.clientX, ev.clientY);
+    });
+  }
+
+  onPointer(_canvas: GameCanvas, handler: PointerHandler) {
+    const xy = (e: {
+      touches?: Array<{ clientX: number; clientY: number; x?: number; y?: number }>;
+      changedTouches?: Array<{ clientX: number; clientY: number; x?: number; y?: number }>;
+    }) => {
+      const touch = e.touches?.[0] || e.changedTouches?.[0];
+      if (!touch) return null;
+      return {
+        clientX: touch.clientX ?? touch.x ?? 0,
+        clientY: touch.clientY ?? touch.y ?? 0,
+      };
+    };
+    const onStart = (e: any) => {
       try {
-        const touch = e.touches?.[0];
-        if (!touch) return;
-        handler(touch.clientX ?? touch.x ?? 0, touch.clientY ?? touch.y ?? 0);
+        const p = xy(e);
+        if (!p) return;
+        handler({ phase: 'down', ...p });
       } catch (err) {
-        console.error('[douyin] onTouchStart handler failed', err);
+        console.error('[douyin] onTouchStart failed', err);
       }
     };
-    tt.onTouchStart(onTouch);
+    const onMove = (e: any) => {
+      try {
+        const p = xy(e);
+        if (!p) return;
+        handler({ phase: 'move', ...p });
+      } catch (err) {
+        console.error('[douyin] onTouchMove failed', err);
+      }
+    };
+    const onEnd = (e: any) => {
+      try {
+        const p = xy(e) || { clientX: 0, clientY: 0 };
+        handler({ phase: 'up', ...p });
+      } catch (err) {
+        console.error('[douyin] onTouchEnd failed', err);
+      }
+    };
+    tt.onTouchStart(onStart);
+    tt.onTouchMove(onMove);
+    tt.onTouchEnd(onEnd);
+    tt.onTouchCancel?.(onEnd);
     return () => {
       try {
-        tt.offTouchStart(onTouch);
+        tt.offTouchStart(onStart);
+        tt.offTouchMove(onMove);
+        tt.offTouchEnd(onEnd);
+        tt.offTouchCancel?.(onEnd);
       } catch {
         /* ignore */
       }

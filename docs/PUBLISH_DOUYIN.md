@@ -20,6 +20,14 @@ npm run build:douyin
 
 浏览器完整试玩：`npm run dev`。
 
+本地改代码自动同步到小游戏包（开发者工具导入 `dist/douyin` 后保持打开）：
+
+```bash
+npm run dev:douyin
+```
+
+微信同理：`npm run dev:wechat`；两端一起：`npm run dev:minigame`。
+
 ## 3. 侧边栏复访（必接）
 
 首页右上角「礼包」入口（宿主 `tt.checkScene({ scene: 'sidebar' })` 为 true 时展示）：

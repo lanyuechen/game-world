@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const target = process.argv[2] === 'douyin' ? 'douyin' : 'wechat';
+/** Soft pack: overwrite in place (watch / DevTools friendly — no full wipe). */
+const soft = process.argv.includes('--soft');
 const root = process.cwd();
 const webDir = path.join(root, `dist/${target}-web`);
 const outDir = path.join(root, `dist/${target}`);
@@ -11,7 +13,7 @@ if (!fs.existsSync(webDir)) {
   process.exit(1);
 }
 
-// Preserve real Douyin appid across re-packs (outDir is wiped below).
+// Preserve real Douyin appid across re-packs (outDir may be wiped below).
 let preservedDouyinAppId = null;
 if (target === 'douyin') {
   const prevCfg = path.join(outDir, 'project.config.json');
@@ -27,7 +29,9 @@ if (target === 'douyin') {
   }
 }
 
-fs.rmSync(outDir, { recursive: true, force: true });
+if (!soft) {
+  fs.rmSync(outDir, { recursive: true, force: true });
+}
 fs.mkdirSync(outDir, { recursive: true });
 
 // Ensure bundled font path works in mini-game package root.
@@ -36,8 +40,18 @@ if (fs.existsSync(fontsSrc)) {
   fs.cpSync(fontsSrc, path.join(outDir, 'fonts'), { recursive: true });
 }
 
-// Copy built assets
+// Keep a stable BGM path for InnerAudioContext (Vite may also emit hashed assets/).
+const bgmSrc = path.join(root, 'assets/audio/bgm.mp3');
+if (fs.existsSync(bgmSrc)) {
+  fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
+  fs.cpSync(bgmSrc, path.join(outDir, 'assets/bgm.mp3'));
+  fs.mkdirSync(path.join(outDir, 'audio'), { recursive: true });
+  fs.cpSync(bgmSrc, path.join(outDir, 'audio/bgm.mp3'));
+}
+
+// Copy built assets (skip source maps — DevTools module graph gets confused by them).
 for (const name of fs.readdirSync(webDir)) {
+  if (name.endsWith('.map')) continue;
   fs.cpSync(path.join(webDir, name), path.join(outDir, name), { recursive: true });
 }
 
@@ -48,9 +62,9 @@ const indexHtml = fs.existsSync(path.join(webDir, 'index.html'))
   : '';
 const scriptMatch = indexHtml.match(/src="([^"]+\.js)"/);
 const cssMatch = indexHtml.match(/href="([^"]+\.css)"/);
-const scriptSrc = fs.existsSync(path.join(webDir, iifeBundle))
-  ? `./${iifeBundle}`
-  : (scriptMatch?.[1] ?? './assets/index.js');
+const bundleFile = fs.existsSync(path.join(webDir, iifeBundle))
+  ? iifeBundle
+  : (scriptMatch?.[1]?.replace(/^\.\//, '') ?? 'assets/index.js');
 const cssHref = cssMatch?.[1];
 
 const adapterSrc = `/** Minimal runtime shims for Canvas2D mini-games (WeChat / Douyin). */
@@ -125,14 +139,17 @@ if (target === 'wechat') {
         packOptions: { ignore: [], include: [] },
         setting: {
           urlCheck: false,
-          es6: true,
-          postcss: true,
-          minified: true,
+          // Vite already emits ES2018 IIFE — leave es6 off to avoid DevTools re-bundling.
+          es6: false,
+          postcss: false,
+          minified: false,
+          enhance: false,
         },
         compileType: 'game',
-        appid: 'wxREPLACE_APPID',
+        appid: 'wx65352f4fd7948d9a',
         projectname: '吃饭睡觉打螺丝',
-        libVersion: 'game',
+        // WeChat DevTools rejects "game"; use a base-lib version string.
+        libVersion: '3.17.3',
       },
       null,
       2,
@@ -149,7 +166,7 @@ if (target === 'wechat') {
     JSON.stringify(
       {
         description: '吃饭睡觉打螺丝',
-        appid: preservedDouyinAppId || 'ttREPLACE_APPID',
+        appid: preservedDouyinAppId || 'tt762e0093e85d66d002',
         projectname: '吃饭睡觉打螺丝',
         compileType: 'game',
         setting: {
@@ -166,11 +183,21 @@ if (target === 'wechat') {
   );
 }
 
-fs.writeFileSync(path.join(outDir, 'web-adapter.js'), adapterSrc);
+// Single-file entry: WeChat/Douyin DevTools are brittle with require() graphs on
+// prebundled IIFEs ("module 'game.js' is not defined"). Inline adapter + game.
+const bundlePath = path.join(outDir, bundleFile);
+if (!fs.existsSync(bundlePath)) {
+  console.error(`Missing game bundle: ${bundlePath}`);
+  process.exit(1);
+}
+let bundleSrc = fs.readFileSync(bundlePath, 'utf8');
+bundleSrc = bundleSrc.replace(/\/\/[#@]\s*sourceMappingURL=.*$/gm, '');
 fs.writeFileSync(
   path.join(outDir, 'game.js'),
-  `require('./web-adapter.js');\nrequire('${scriptSrc.replace(/^\.\//, './')}');\n`,
+  `${adapterSrc}\n;\n${bundleSrc}\n`,
 );
+// Keep loose copies only for debugging; entry is game.js alone.
+fs.writeFileSync(path.join(outDir, 'web-adapter.js'), adapterSrc);
 
 // Drop browser-only index.html so tools don't treat this as a web project.
 const htmlPath = path.join(outDir, 'index.html');

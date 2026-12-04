@@ -6,6 +6,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:wechat": "node scripts/dev-minigame.mjs wechat",
+    "dev:douyin": "node scripts/dev-minigame.mjs douyin",
+    "dev:minigame": "node scripts/dev-minigame.mjs both",
     "build": "tsc --noEmit && vite build",
     "build:wechat": "vite build --mode wechat && node scripts/pack-minigame.mjs wechat",
     "build:douyin": "vite build --mode douyin && node scripts/pack-minigame.mjs douyin",

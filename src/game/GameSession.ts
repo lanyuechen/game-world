@@ -1,4 +1,5 @@
 import remoteDefaults from '../../configs/remote.defaults.json';
+import { sfxBinLand, sfxBinLeave, sfxBufferIn, sfxScrewIn, sfxShuffle } from '../audio/Audio';
 import { ScrewWorld } from '../physics/ScrewWorld';
 import { LAYOUT, playRect, binSlotCenter, bufferSlotCenter, binRect } from '../ui/layout';
 import type { LevelDef, ScrewColor } from '../types';
@@ -42,6 +43,15 @@ export interface FlyingScrew {
   fromBuffer?: boolean;
 }
 
+/** In-place color crossfade while the shuffle prop runs. */
+export interface ShuffleFade {
+  screwId: string;
+  from: ScrewColor;
+  to: ScrewColor;
+  /** 0..1 */
+  t: number;
+}
+
 /** Per-seat draw pose while buffer items slide left after a removal. */
 export type BufferDrawPos = { x: number; y: number; wait: number };
 
@@ -59,6 +69,26 @@ const DEFAULT_UNLOCKED = 2;
 /** Hit radius for the locked buffer seat. */
 const BUFFER_LOCK_HIT_R = 28;
 
+/** Derangement so every screw leaves its hole (n ≥ 2). */
+function derangeIndices(n: number): number[] {
+  const a = Array.from({ length: n }, (_, i) => i);
+  for (let i = n - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    const tmp = a[i];
+    a[i] = a[j];
+    a[j] = tmp;
+  }
+  for (let i = 0; i < n; i++) {
+    if (a[i] === i) {
+      const j = (i + 1) % n;
+      const tmp = a[i];
+      a[i] = a[j];
+      a[j] = tmp;
+    }
+  }
+  return a;
+}
+
 export class GameSession {
   level: LevelDef;
   world: ScrewWorld;
@@ -68,6 +98,9 @@ export class GameSession {
   bins: BinState[] = [];
   bucketSize: number;
   flying: FlyingScrew[] = [];
+  /** Shuffle-prop in-place color fades (visible nails only). */
+  shuffleFades: ShuffleFade[] = [];
+  private shuffleFadeById = new Map<string, ShuffleFade>();
   /** Visual positions for buffer screws (lerps toward slot centers). */
   bufferDrawPos: BufferDrawPos[] = [];
   undoStack: UndoFrame[] = [];
@@ -210,9 +243,18 @@ export class GameSession {
     );
   }
 
+  /** True while shuffle color fades are running. */
+  isShuffling(): boolean {
+    return this.shuffleFades.length > 0;
+  }
+
+  shuffleFadeFor(screwId: string): ShuffleFade | null {
+    return this.shuffleFadeById.get(screwId) ?? null;
+  }
+
   /** `true` unscrewed; `'blocked'` occluded; `false` miss. */
   tap(x: number, y: number): boolean | 'blocked' {
-    if (this.status !== 'playing') return false;
+    if (this.status !== 'playing' || this.isShuffling()) return false;
     const id = this.world.hitTestScrew(x, y, this.visibleLayerWindow);
     if (!id) return false;
     return this.unscrew(id);
@@ -408,6 +450,7 @@ export class GameSession {
     bin.animT = 0;
     // Keep count at full during leave so the packed screws stay visible.
     bin.count = this.bucketSize;
+    sfxBinLeave();
   }
 
   private finishBinLeave(binIndex: number) {
@@ -428,11 +471,14 @@ export class GameSession {
         bin.count += 1;
         if (bin.count >= this.bucketSize) {
           this.startBinLeave(f.binIndex);
+        } else {
+          sfxScrewIn();
         }
       }
       // Chain: next matching buffer screw can fly after this one lands.
       this.flushBufferToBins();
     } else {
+      sfxBufferIn();
       this.buffer.push(f.color);
       const dest = this.bufferSlotPos(this.buffer.length - 1);
       // If we flew straight to the seat, snap; otherwise keep offset and lerp in.
@@ -528,6 +574,7 @@ export class GameSession {
 
   update(dt: number) {
     this.world.step(dt * 1000);
+    this.tickShuffleFades(dt);
     if (this.shake > 0) this.shake *= 0.85;
     if (this.rejectScrewId) {
       this.rejectT += dt;
@@ -553,10 +600,11 @@ export class GameSession {
         if (bin.animT >= 1) {
           bin.anim = 'idle';
           bin.animT = 0;
-        }
-      }
+          sfxBinLand();
           // Only after the box lands may buffer screws fly up into it.
           this.flushBufferToBins();
+        }
+      }
     }
 
     // Buffer tray left-shift after a screw flies out.
@@ -656,29 +704,75 @@ export class GameSession {
     return had;
   }
 
+  /** True if this nail is on the playable visible layers (same window as draw/tap). */
+  private screwOnPlayLayers(screwId: string): boolean {
+    const sc = this.world.screws.get(screwId);
+    if (!sc || sc.removed) return false;
+    const board = this.world.boards.get(sc.def.boardId);
+    if (!board?.alive) return false;
+    const playMax = this.world.minAliveLayer() + this.visibleLayerWindow - 1;
+    return board.layer <= playMax;
+  }
+
   /**
-   * Prop: randomly reassign colors among remaining board screws
-   * (same as swapping their “positions” for match gameplay).
+   * Prop: randomly reassign colors among remaining board screws.
+   * Visible nails crossfade in place; deep-layer nails swap instantly.
    */
   shuffleBoardScrews(): boolean {
-    if (this.status !== 'playing' || this.flying.length > 0) return false;
+    if (this.status !== 'playing' || this.flying.length > 0 || this.isShuffling()) {
+      return false;
+    }
     const active = [...this.world.screws.values()].filter((s) => !s.removed);
     if (active.length < 2) return false;
-    const colors = active.map((s) => s.def.color);
-    for (let i = colors.length - 1; i > 0; i--) {
-      const j = (Math.random() * (i + 1)) | 0;
-      const tmp = colors[i];
-      colors[i] = colors[j];
-      colors[j] = tmp;
+
+    const n = active.length;
+    const perm = derangeIndices(n);
+    const nextColors: ScrewColor[] = active.map((_, i) => active[perm[i]].def.color);
+
+    this.shuffleFades = [];
+    this.shuffleFadeById.clear();
+
+    for (let i = 0; i < n; i++) {
+      const screw = active[i];
+      const from = screw.def.color;
+      const to = nextColors[i];
+      if (from === to) continue;
+
+      if (this.screwOnPlayLayers(screw.def.id)) {
+        const fade: ShuffleFade = { screwId: screw.def.id, from, to, t: 0 };
+        this.shuffleFades.push(fade);
+        this.shuffleFadeById.set(screw.def.id, fade);
+      } else {
+        screw.def.color = to;
+      }
     }
-    for (let i = 0; i < active.length; i++) {
-      active[i].def.color = colors[i];
-    }
+
     this.hintScrewId = null;
     this.undoStack = [];
-    this.shake = 8;
     this.message = '螺丝已打乱';
+    sfxShuffle();
+    this.shake = 3;
     return true;
+  }
+
+  private tickShuffleFades(dt: number) {
+    if (this.shuffleFades.length === 0) return;
+
+    const speed = 2.4; // ~0.4s
+    let done = true;
+    for (const f of this.shuffleFades) {
+      f.t = Math.min(1, f.t + dt * speed);
+      if (f.t < 1) done = false;
+    }
+
+    if (!done) return;
+
+    for (const f of this.shuffleFades) {
+      const screw = this.world.screws.get(f.screwId);
+      if (screw && !screw.removed) screw.def.color = f.to;
+    }
+    this.shuffleFades = [];
+    this.shuffleFadeById.clear();
   }
 
   canUndo() {
