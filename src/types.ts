@@ -51,6 +51,8 @@ export interface LevelDef {
   screws: LevelScrew[];
   tutorial?: boolean;
   hint?: string;
+  /** Keep boards static even with 1 nail left (FTUE — no swing yet). */
+  noHinge?: boolean;
 }
 
 export type ScreenId =

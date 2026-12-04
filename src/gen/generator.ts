@@ -504,72 +504,6 @@ export function generateMany(count: number, startIndex = 6): LevelDef[] {
   return out;
 }
 
-/** Force a solvable level with fixed params (for test packs). */
-export function generateForced(params: GenParams, name: string): LevelDef {
-  for (let attempt = 0; attempt < 80; attempt++) {
-    const level = generateLevel({ ...params, seed: params.seed + attempt * 31 });
-    if (level) {
-      level.name = name;
-      return level;
-    }
-  }
-  // Last resort: ease buffer / colors until something passes the discrete solver.
-  for (let ease = 0; ease < 8; ease++) {
-    const level = generateLevel({
-      ...params,
-      seed: params.seed + 9000 + ease,
-      colors: Math.max(2, params.colors - Math.floor(ease / 2)),
-      bufferSlots: params.bufferSlots + ease,
-      boardsPerLayer: Math.max(2, params.boardsPerLayer - (ease > 4 ? 1 : 0)),
-    });
-    if (level) {
-      level.name = name;
-      return level;
-    }
-  }
-  throw new Error(`Failed to generate test level: ${name}`);
-}
-
-/** Two fixed test levels: simple 3-layer + dense multi-layer. */
-export function makeTestLevels(): LevelDef[] {
-  const simple = generateForced(
-    {
-      index: 12, // mid shape pool (easy+mid)
-      seed: 42001,
-      colors: 3,
-      layers: 3,
-      boardsPerLayer: 3,
-      bufferSlots: 5,
-      bucketSize: 3,
-      binSlots: 2, // 2 open boxes; 2 more via rewarded unlock
-    },
-    '简单 · 3 层',
-  );
-  simple.hint = '3 层叠板，颜色少、暂存宽，用来验证基础流程';
-
-  const hard = generateForced(
-    {
-      index: 80, // unlocks hard shapes
-      seed: 88013,
-      colors: 6,
-      layers: 7,
-      boardsPerLayer: 4,
-      bufferSlots: 3,
-      bucketSize: 3,
-      binSlots: 2,
-    },
-    '复杂 · 多层',
-  );
-  hard.hint = '7 层密铺，颜色多、暂存紧，用来压测遮挡与难度';
-
-  return [simple, hard].map((l, i) => {
-    l.index = i + 1;
-    l.id = `TEST${l.index}`;
-    l.tutorial = false;
-    return l;
-  });
-}
-
 export function makeTutorialLevels(): LevelDef[] {
   const mk = (
     index: number,
@@ -594,24 +528,30 @@ export function makeTutorialLevels(): LevelDef[] {
 
   return [
     (() => {
+      // Ultra-simple FTUE: one square, three same-color screws, no swing.
       const level = mk(
         1,
         '第一课：拧下来',
-        '点击螺丝拧下，同色收满 3 颗会消除',
+        '点螺丝拧下，同色收满 3 颗会消除',
         [
           {
             id: 'b0',
-            shapeId: 'plank',
+            shapeId: 'square',
             layer: 0,
             x: 320,
             y: 360,
             angle: 0,
-            scale: 1.25,
+            scale: 1.35,
           },
         ],
-        screwsOnShape('b0', 'plank', ['red', 'red', 'red'], 's'),
+        [
+          { id: 's0', boardId: 'b0', color: 'red', local: { x: -28, y: -28 } },
+          { id: 's1', boardId: 'b0', color: 'red', local: { x: 28, y: -28 } },
+          { id: 's2', boardId: 'b0', color: 'red', local: { x: 0, y: 28 } },
+        ],
       );
       level.binSlots = 1;
+      level.noHinge = true;
       return level;
     })(),
     mk(

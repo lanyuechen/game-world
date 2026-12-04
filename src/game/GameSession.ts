@@ -130,9 +130,10 @@ export class GameSession {
       this.level.bufferSlots,
     );
     this.bucketSize = this.level.bucketSize;
+    // Honor level.binSlots (tutorial L1 uses 1); default still 2 open boxes.
     this.unlockedBins = Math.min(
       TOTAL_BIN_SLOTS,
-      Math.max(DEFAULT_UNLOCKED, this.level.binSlots || DEFAULT_UNLOCKED),
+      Math.max(1, this.level.binSlots || DEFAULT_UNLOCKED),
     );
     this.bins = Array.from({ length: TOTAL_BIN_SLOTS }, (_, i) => ({
       color: null,
@@ -462,6 +463,9 @@ export class GameSession {
     bin.animT = 0;
     // Buffer→bin flush waits until the new box finishes falling in.
     this.refreshBinColors();
+    // Last bucket leave used to skip win forever: checkEnd during `leave` bails,
+    // and nothing re-checked after the anim. Tutorial L1 is all-in-one-bin.
+    this.checkEnd();
   }
 
   private commitFlight(f: FlyingScrew) {
@@ -603,6 +607,7 @@ export class GameSession {
           sfxBinLand();
           // Only after the box lands may buffer screws fly up into it.
           this.flushBufferToBins();
+          this.checkEnd();
         }
       }
     }

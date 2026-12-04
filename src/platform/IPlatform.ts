@@ -2,6 +2,24 @@ import type { GameCanvas } from './canvas';
 
 export type RewardedResult = 'rewarded' | 'closed' | 'failed';
 
+/** Payload for system menu share + button share. */
+export type SharePayload = {
+  title: string;
+  /** Launch query, e.g. from=share&level=3 */
+  query?: string;
+  imageUrl?: string;
+  desc?: string;
+};
+
+export type ShareApi = {
+  /** Show host share menu (… → 转发). */
+  enableShareMenu(): void;
+  /** Default title/query for passive (menu) share. */
+  setDefaultShare(getPayload: () => SharePayload): void;
+  /** Active share from a button (must run in user gesture). */
+  share(payload?: SharePayload): Promise<boolean>;
+};
+
 /** Douyin 侧边栏复访 (optional — only Douyin implements). */
 export type SidebarRevisitApi = {
   /** Host supports navigateToScene('sidebar'). */
@@ -50,6 +68,8 @@ export interface IPlatform {
   onPointer?(canvas: GameCanvas, handler: PointerHandler): () => void;
   /** Present on Douyin when 侧边栏复访 is wired. */
   sidebar?: SidebarRevisitApi;
+  /** Share / 转发 (WeChat + Douyin + browser fallback). */
+  share: ShareApi;
 }
 
 declare const wx: any;

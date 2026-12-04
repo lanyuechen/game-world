@@ -1,11 +1,79 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, PointerHandler, RewardedResult } from './IPlatform';
+import type { IPlatform, PointerHandler, RewardedResult, ShareApi, SharePayload } from './IPlatform';
+import { DEFAULT_SHARE, resolveShare } from './shareHelpers';
 
 declare const wx: any;
 
 export class WechatPlatform implements IPlatform {
   name = 'wechat' as const;
   private rewarded: any = null;
+  private defaultShare: () => SharePayload = () => ({ ...DEFAULT_SHARE });
+  private shareMenuReady = false;
+
+  share: ShareApi = {
+    enableShareMenu: () => {
+      if (this.shareMenuReady) return;
+      this.shareMenuReady = true;
+      try {
+        wx.showShareMenu?.({
+          withShareTicket: true,
+          menus: ['shareAppMessage', 'shareTimeline'],
+        });
+      } catch {
+        /* ignore */
+      }
+      try {
+        wx.onShareAppMessage?.(() => {
+          const p = this.defaultShare();
+          return {
+            title: p.title,
+            imageUrl: p.imageUrl || '',
+            query: p.query || 'from=share',
+          };
+        });
+      } catch {
+        /* ignore */
+      }
+      try {
+        wx.onShareTimeline?.(() => {
+          const p = this.defaultShare();
+          return {
+            title: p.title,
+            imageUrl: p.imageUrl || '',
+            query: p.query || 'from=share',
+          };
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    setDefaultShare: (getPayload) => {
+      this.defaultShare = getPayload;
+    },
+    share: (payload) =>
+      new Promise((resolve) => {
+        const p = resolveShare(payload, this.defaultShare);
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        try {
+          wx.shareAppMessage({
+            title: p.title,
+            imageUrl: p.imageUrl || '',
+            query: p.query || 'from=share',
+            success: () => done(true),
+            fail: () => done(false),
+            // Host often omits success — treat sheet open as ok.
+            complete: () => done(true),
+          });
+        } catch {
+          done(false);
+        }
+      }),
+  };
 
   storage = {
     get(key: string) {

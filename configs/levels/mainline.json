@@ -4,20 +4,21 @@
     "index": 1,
     "seed": 1,
     "name": "第一课：拧下来",
-    "hint": "点击螺丝拧下，同色收满 3 颗会消除",
+    "hint": "点螺丝拧下，同色收满 3 颗会消除",
     "tutorial": true,
+    "noHinge": true,
     "bufferSlots": 5,
     "bucketSize": 3,
     "binSlots": 1,
     "boards": [
       {
         "id": "b0",
-        "shapeId": "plank",
+        "shapeId": "square",
         "layer": 0,
         "x": 320,
         "y": 360,
         "angle": 0,
-        "scale": 1.25
+        "scale": 1.35
       }
     ],
     "screws": [
@@ -26,8 +27,8 @@
         "boardId": "b0",
         "color": "red",
         "local": {
-          "x": -1,
-          "y": 1
+          "x": -28,
+          "y": -28
         }
       },
       {
@@ -35,8 +36,8 @@
         "boardId": "b0",
         "color": "red",
         "local": {
-          "x": -65,
-          "y": -15
+          "x": 28,
+          "y": -28
         }
       },
       {
@@ -44,8 +45,8 @@
         "boardId": "b0",
         "color": "red",
         "local": {
-          "x": 63,
-          "y": -15
+          "x": 0,
+          "y": 28
         }
       }
     ]

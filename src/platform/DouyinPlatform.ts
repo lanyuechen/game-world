@@ -1,5 +1,12 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, PointerHandler, RewardedResult, SidebarRevisitApi } from './IPlatform';
+import type {
+  IPlatform,
+  PointerHandler,
+  RewardedResult,
+  ShareApi,
+  SharePayload,
+  SidebarRevisitApi,
+} from './IPlatform';
 import {
   checkSidebarScene,
   getLastShowOptions,
@@ -8,6 +15,7 @@ import {
   navigateToSidebarScene,
   onDouyinShow,
 } from './sidebarRevisit';
+import { DEFAULT_SHARE, resolveShare } from './shareHelpers';
 
 declare const tt: any;
 
@@ -15,6 +23,60 @@ export class DouyinPlatform implements IPlatform {
   name = 'douyin' as const;
   private rewarded: any = null;
   private sidebarExist = false;
+  private defaultShare: () => SharePayload = () => ({ ...DEFAULT_SHARE });
+  private shareMenuReady = false;
+
+  share: ShareApi = {
+    enableShareMenu: () => {
+      if (this.shareMenuReady) return;
+      this.shareMenuReady = true;
+      try {
+        tt.showShareMenu?.({ success() {}, fail() {} });
+      } catch {
+        /* ignore */
+      }
+      try {
+        // Passive share from host menu.
+        tt.onShareAppMessage?.(() => {
+          const p = this.defaultShare();
+          return {
+            title: p.title,
+            desc: p.desc || p.title,
+            imageUrl: p.imageUrl || '',
+            query: p.query || 'from=share',
+          };
+        });
+      } catch {
+        /* ignore */
+      }
+    },
+    setDefaultShare: (getPayload) => {
+      this.defaultShare = getPayload;
+    },
+    share: (payload) =>
+      new Promise((resolve) => {
+        const p = resolveShare(payload, this.defaultShare);
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        try {
+          tt.shareAppMessage({
+            title: p.title,
+            desc: p.desc || p.title,
+            imageUrl: p.imageUrl || '',
+            query: p.query || 'from=share',
+            success: () => done(true),
+            fail: () => done(false),
+            complete: () => done(true),
+          });
+        } catch {
+          done(false);
+        }
+      }),
+  };
 
   sidebar: SidebarRevisitApi = {
     isSupported: () => this.sidebarExist,

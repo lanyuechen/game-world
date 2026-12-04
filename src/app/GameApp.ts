@@ -63,6 +63,7 @@ import {
 import { showRewarded } from '../iaa/Ads';
 import { getPlatform } from '../platform';
 import type { GameCanvas } from '../platform/canvas';
+import { SHARE_COVER_PATH } from '../platform/shareHelpers';
 import {
   getMusicVolume,
   getSfxVolume,
@@ -191,7 +192,31 @@ export class GameApp {
       // soft gate: still allow home, privacy in settings
     }
 
+    this.initShare();
     void this.initSidebarRevisit();
+  }
+
+  /** Host share menu + dynamic title (level-aware after clear). */
+  private initShare() {
+    const platform = getPlatform();
+    platform.share.enableShareMenu();
+    platform.share.setDefaultShare(() => this.buildSharePayload());
+  }
+
+  private buildSharePayload() {
+    const lv = this.levelIndex;
+    const cleared =
+      this.screen === 'result' || (this.session?.status === 'won' && this.screen === 'play');
+    const title = cleared
+      ? `我过了第 ${lv} 关「吃饭睡觉打螺丝」，你也来拧！`
+      : `吃饭睡觉打螺丝 — 一起来拧！`;
+    return {
+      title,
+      desc: '轻松解压的螺丝小游戏',
+      query: `from=share&level=${lv}`,
+      // One local cover for WeChat + Douyin (platform console assets are not shared).
+      imageUrl: SHARE_COVER_PATH,
+    };
   }
 
   private async initSidebarRevisit() {
@@ -371,6 +396,8 @@ export class GameApp {
     if (this.screen !== 'play' || !this.session || this.session.status !== 'lost') return;
     if (this.failAnnounced) return;
     this.failAnnounced = true;
+    // Dialog pauses session.update, which would freeze shake mid-decay → perpetual jitter.
+    this.session.shake = 0;
     sfxFail();
     track('level_fail', { index: this.levelIndex });
     this.openDialog('fail');
@@ -1169,8 +1196,10 @@ export class GameApp {
     const s = this.session;
     if (!s) return;
     const ctx = this.ctx;
-    const shakeX = (Math.random() - 0.5) * s.shake;
-    const shakeY = (Math.random() - 0.5) * s.shake;
+    // No camera shake under fail overlay (update is paused; residual shake would loop forever).
+    const shakeAmt = this.dialog?.id === 'fail' ? 0 : s.shake;
+    const shakeX = (Math.random() - 0.5) * shakeAmt;
+    const shakeY = (Math.random() - 0.5) * shakeAmt;
     ctx.save();
     ctx.translate(shakeX, shakeY);
 
@@ -1777,22 +1806,56 @@ export class GameApp {
   }
 
   drawResult() {
-    drawCrayonText(this.ctx, '过关！', VIEW_W / 2, 360, { size: 64 });
+    const btnX = VIEW_W / 2 - 140;
+    const btnW = 280;
+    const btnH = 76;
+    const gap = 20;
+    let y = 460;
+
+    drawCrayonText(this.ctx, '过关！', VIEW_W / 2, 340, { size: 64 });
+    drawCrayonText(this.ctx, `第 ${this.levelIndex} 关`, VIEW_W / 2, 400, {
+      size: 26,
+      color: '#6B4E32',
+    });
+
     this.addBtn({
       id: 'next',
-      x: VIEW_W / 2 - 140,
-      y: 480,
-      w: 280,
-      h: 76,
+      x: btnX,
+      y,
+      w: btnW,
+      h: btnH,
       label: '下一关',
       onClick: () => this.startLevel(Math.min(levelCount(), this.levelIndex + 1)),
     });
+    y += btnH + gap;
+
+    this.addBtn({
+      id: 'share',
+      x: btnX,
+      y,
+      w: btnW,
+      h: btnH,
+      label: '炫耀一下',
+      onClick: async () => {
+        const payload = this.buildSharePayload();
+        track('share_tap', { placement: 'result', level: this.levelIndex });
+        const ok = await getPlatform().share.share(payload);
+        track(ok ? 'share_ok' : 'share_fail', {
+          placement: 'result',
+          level: this.levelIndex,
+        });
+        if (ok) this.showToast('感谢分享！');
+        else this.showToast('暂无法分享');
+      },
+    });
+    y += btnH + gap;
+
     this.addBtn({
       id: 'double',
-      x: VIEW_W / 2 - 140,
-      y: 580,
-      w: 280,
-      h: 76,
+      x: btnX,
+      y,
+      w: btnW,
+      h: btnH,
       label: '双倍奖励',
       onClick: async () => {
         if (!this.doubleRewardAvailable) {
@@ -1807,12 +1870,14 @@ export class GameApp {
         }
       },
     });
+    y += btnH + gap;
+
     this.addBtn({
       id: 'home',
-      x: VIEW_W / 2 - 140,
-      y: 680,
-      w: 280,
-      h: 76,
+      x: btnX,
+      y,
+      w: btnW,
+      h: btnH,
       label: '回首页',
       onClick: () => {
         this.screen = 'home';

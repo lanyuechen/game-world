@@ -1,12 +1,12 @@
-import { makeTestLevels } from '../gen/generator';
+import mainline from '../../configs/levels/mainline.json';
 import type { LevelDef } from '../types';
 
 let cached: LevelDef[] | null = null;
 
 export function getAllLevels(): LevelDef[] {
   if (cached) return cached;
-  // Test pack only: one simple 3-layer + one dense multi-layer.
-  cached = makeTestLevels();
+  // Official pack: tutorials (T1…) + generated mainline.
+  cached = mainline as LevelDef[];
   return cached;
 }
 

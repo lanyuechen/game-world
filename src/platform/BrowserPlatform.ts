@@ -1,8 +1,40 @@
 import type { GameCanvas } from './canvas';
-import type { IPlatform, PointerHandler, RewardedResult } from './IPlatform';
+import type { IPlatform, PointerHandler, RewardedResult, ShareApi, SharePayload } from './IPlatform';
+import { DEFAULT_SHARE, resolveShare } from './shareHelpers';
 
 export class BrowserPlatform implements IPlatform {
   name = 'browser' as const;
+  private defaultShare: () => SharePayload = () => ({ ...DEFAULT_SHARE });
+
+  share: ShareApi = {
+    enableShareMenu: () => {
+      /* no host menu */
+    },
+    setDefaultShare: (getPayload) => {
+      this.defaultShare = getPayload;
+    },
+    share: async (payload) => {
+      const p = resolveShare(payload, this.defaultShare);
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+          await navigator.share({
+            title: p.title,
+            text: p.desc || p.title,
+            url: typeof location !== 'undefined' ? location.href : undefined,
+          });
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      try {
+        window.alert(`【分享预览】\n${p.title}`);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
 
   storage = {
     get(key: string) {

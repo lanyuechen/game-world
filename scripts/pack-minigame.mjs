@@ -49,6 +49,13 @@ if (fs.existsSync(bgmSrc)) {
   fs.cpSync(bgmSrc, path.join(outDir, 'audio/bgm.mp3'));
 }
 
+// Share cover for wx/tt.shareAppMessage imageUrl (local package path only).
+const shareCoverSrc = path.join(root, 'assets/share-cover.png');
+if (fs.existsSync(shareCoverSrc)) {
+  fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
+  fs.cpSync(shareCoverSrc, path.join(outDir, 'assets/share-cover.png'));
+}
+
 // Copy built assets (skip source maps — DevTools module graph gets confused by them).
 for (const name of fs.readdirSync(webDir)) {
   if (name.endsWith('.map')) continue;

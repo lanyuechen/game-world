@@ -115,6 +115,8 @@ export class ScrewWorld {
   height: number;
   /** Play-field box — boards outside this are culled / visually clipped. */
   playArea = { x: 0, y: 0, w: 0, h: 0 };
+  /** FTUE: keep boards static even with 1 nail (no gravity swing). */
+  noHinge = false;
 
   constructor(width: number, height: number) {
     this.width = width;
@@ -132,6 +134,7 @@ export class ScrewWorld {
   }
 
   clearLevel() {
+    this.noHinge = false;
     for (const s of this.screws.values()) {
       if (s.constraint) World.remove(this.engine.world, s.constraint);
       World.remove(this.engine.world, s.body);
@@ -362,8 +365,9 @@ export class ScrewWorld {
     this.clearBoardConstraints(board.id);
     board.hingeScrewId = null;
 
-    if (left.length >= 2) {
+    if (left.length >= 2 || (this.noHinge && left.length === 1)) {
       // Stay locked — avoid re-setStatic churn (can micro-pop compound bodies).
+      // FTUE noHinge: also stay locked with the last nail (teach swing later).
       Body.setVelocity(board.body, { x: 0, y: 0 });
       Body.setAngularVelocity(board.body, 0);
       if (!board.body.isStatic) Body.setStatic(board.body, true);
@@ -435,6 +439,7 @@ export class ScrewWorld {
   loadLevel(level: LevelDef, playArea: { x: number; y: number; w: number; h: number }) {
     this.clearLevel();
     this.playArea = { ...playArea };
+    this.noHinge = !!level.noHinge;
     const origin = { x: playArea.x, y: playArea.y };
 
     const holesByBoard = new Map<string, Vec2[]>();
