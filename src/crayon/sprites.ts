@@ -52,6 +52,8 @@ export function bakeCrayonPolygonSprite(
     /** Body-local hole centers punched fully transparent. */
     holesLocal?: Vec2[];
     holeRadius?: number;
+    /** Interior wood cutouts (polygons) punched transparent. */
+    voidsLocal?: Vec2[][];
   },
 ): CrayonSprite {
   return getOrBake(key, () => {
@@ -84,6 +86,32 @@ export function bakeCrayonPolygonSprite(
       crayonFill: opts.crayonFill ?? true,
       alpha: 1,
     });
+    // Punch interior voids, then stroke their rims.
+    if (opts.voidsLocal?.length) {
+      for (let vi = 0; vi < opts.voidsLocal.length; vi++) {
+        const voidPoly = opts.voidsLocal[vi];
+        if (voidPoly.length < 3) continue;
+        const vs = voidPoly.map((p) => ({ x: p.x + ax, y: p.y + ay }));
+        ctx.save();
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.beginPath();
+        ctx.moveTo(vs[0].x, vs[0].y);
+        for (let i = 1; i < vs.length; i++) ctx.lineTo(vs[i].x, vs[i].y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        // Ink edge on the wood; cream lip for the cutout is drawn by torn-paper rim.
+        drawCrayonPolygon(ctx, vs, {
+          fill: 'rgba(0,0,0,0)',
+          stroke: opts.stroke ?? INK,
+          seed: opts.seed * 17 + vi * 13,
+          lineWidth: lw,
+          wobble: wob * 0.85,
+          crayonFill: false,
+          alpha: 1,
+        });
+      }
+    }
     // Punch seats transparent, then crayon rim (same hand-drawn stroke as bin holes /
     // board border width, ink black only — no cream fill).
     if (opts.holesLocal?.length && holeR > 0) {
@@ -152,12 +180,16 @@ export function boardSprite(
   holeRadius = 0,
   /** Absolute stack layer — drives distinct wood tone vs screws. */
   layer = 0,
+  voidsLocal: Vec2[][] = [],
 ): CrayonSprite {
   const fill = boardLayerFill(layer, variant);
   const lineWidth = variant === 'top' ? 3.8 : variant === 'under' ? 2.8 : 2.4;
   const stroke = variant === 'gray' ? '#5A5652' : INK;
+  const voidKey = voidsLocal.length
+    ? `:v${voidsLocal.length}:${voidsLocal.reduce((n, v) => n + v.length, 0)}`
+    : '';
   return bakeCrayonPolygonSprite(
-    `board:${boardId}:L${layer}:${variant}:h${holesLocal.length}:r${holeRadius}`,
+    `board:${boardId}:L${layer}:${variant}:h${holesLocal.length}:r${holeRadius}${voidKey}`,
     outlineLocal,
     {
       fill,
@@ -170,6 +202,7 @@ export function boardSprite(
       pad: 12,
       holesLocal,
       holeRadius,
+      voidsLocal,
     },
   );
 }
@@ -267,6 +300,22 @@ export function playFieldSprite(w: number, h: number): CrayonSprite {
     lineWidth: 3.2,
     wobble: 2.2,
     crayonFill: true,
+    alpha: 0.92,
+  });
+}
+
+/**
+ * Editor play-field frame: flat cream panel + hand-drawn stroke
+ * (no wax scribble fill — keeps a clean white/cream ground).
+ */
+export function playFieldFrameSprite(w: number, h: number): CrayonSprite {
+  return bakeRoundRectSprite(`fieldFrame:${w}x${h}`, w, h, 20, {
+    fill: '#F8F0E2',
+    stroke: 'rgba(58,42,26,0.55)',
+    seed: 42,
+    lineWidth: 3.2,
+    wobble: 2.2,
+    crayonFill: false,
     alpha: 0.92,
   });
 }

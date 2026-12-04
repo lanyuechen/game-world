@@ -52,13 +52,59 @@ export function circleOverlapsPolygon(c: Vec2, radius: number, poly: Vec2[]): bo
   return distToPolygonEdge(c, poly) <= radius;
 }
 
+/** Point in outer wood and not inside any interior void. */
+export function pointInSolid(
+  p: Vec2,
+  outer: Vec2[],
+  voids?: Vec2[][] | null,
+): boolean {
+  if (!pointInPolygon(p, outer)) return false;
+  if (voids) {
+    for (const v of voids) {
+      if (v.length >= 3 && pointInPolygon(p, v)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Circle overlaps solid wood (outer minus voids).
+ * Deep inside a void → no hit; near void rim can still touch wood.
+ */
+export function circleOverlapsSolid(
+  c: Vec2,
+  radius: number,
+  outer: Vec2[],
+  voids?: Vec2[][] | null,
+): boolean {
+  if (!circleOverlapsPolygon(c, radius, outer)) return false;
+  if (voids) {
+    for (const v of voids) {
+      if (v.length < 3) continue;
+      if (pointInPolygon(c, v) && distToPolygonEdge(c, v) >= radius) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Valid nail site: inside solid wood, with clearance from the outline
- * (never in concave hollows / outside the polygon).
+ * (never in concave hollows / outside the polygon / inside voids).
  */
-export function isSolidHoleSite(p: Vec2, poly: Vec2[], margin: number): boolean {
-  if (!pointInPolygon(p, poly)) return false;
-  return distToPolygonEdge(p, poly) >= margin;
+export function isSolidHoleSite(
+  p: Vec2,
+  poly: Vec2[],
+  margin: number,
+  voids?: Vec2[][] | null,
+): boolean {
+  if (!pointInSolid(p, poly, voids)) return false;
+  if (distToPolygonEdge(p, poly) < margin) return false;
+  if (voids) {
+    for (const v of voids) {
+      if (v.length >= 3 && distToPolygonEdge(p, v) < margin) return false;
+    }
+  }
+  return true;
 }
 
 function bbox(poly: Vec2[]) {
@@ -75,13 +121,18 @@ function bbox(poly: Vec2[]) {
   return { minX, maxX, minY, maxY };
 }
 
-function collectCandidates(poly: Vec2[], margin: number, step: number): Vec2[] {
+function collectCandidates(
+  poly: Vec2[],
+  margin: number,
+  step: number,
+  voids?: Vec2[][] | null,
+): Vec2[] {
   const { minX, maxX, minY, maxY } = bbox(poly);
   const out: Vec2[] = [];
   for (let y = minY + margin; y <= maxY - margin; y += step) {
     for (let x = minX + margin; x <= maxX - margin; x += step) {
       const p = { x, y };
-      if (isSolidHoleSite(p, poly, margin)) out.push(p);
+      if (isSolidHoleSite(p, poly, margin, voids)) out.push(p);
     }
   }
   return out;
@@ -94,27 +145,28 @@ function collectCandidates(poly: Vec2[], margin: number, step: number): Vec2[] {
 export function placeHolesInSolid(
   vertices: Vec2[],
   count: number,
-  opts?: { margin?: number; minSep?: number },
+  opts?: { margin?: number; minSep?: number; voids?: Vec2[][] | null },
 ): Vec2[] {
   if (count <= 0 || vertices.length < 3) return [];
 
+  const voids = opts?.voids ?? null;
   let margin = opts?.margin ?? 18;
   let minSep = opts?.minSep ?? 44;
   let step = 8;
 
-  let candidates = collectCandidates(vertices, margin, step);
+  let candidates = collectCandidates(vertices, margin, step, voids);
   // Relax margins if the shape is too thin to host holes.
   while (candidates.length < count && margin > 8) {
     margin -= 2;
     minSep = Math.max(28, minSep - 4);
-    candidates = collectCandidates(vertices, margin, step);
+    candidates = collectCandidates(vertices, margin, step, voids);
   }
   while (candidates.length < count && step > 4) {
     step -= 1;
-    candidates = collectCandidates(vertices, margin, step);
+    candidates = collectCandidates(vertices, margin, step, voids);
   }
   if (!candidates.length) {
-    // Last resort: polygon centroid if inside.
+    // Last resort: polygon centroid if inside solid wood.
     let cx = 0;
     let cy = 0;
     for (const v of vertices) {
@@ -124,7 +176,7 @@ export function placeHolesInSolid(
     cx /= vertices.length;
     cy /= vertices.length;
     const c = { x: cx, y: cy };
-    return pointInPolygon(c, vertices) ? [c] : [{ ...vertices[0] }];
+    return pointInSolid(c, vertices, voids) ? [c] : [{ ...vertices[0] }];
   }
 
   const chosen: Vec2[] = [];
@@ -181,12 +233,13 @@ export function placeHolesInSolid(
 export function sanitizeHoles(
   vertices: Vec2[],
   holes: Vec2[],
-  opts?: { margin?: number; minSep?: number },
+  opts?: { margin?: number; minSep?: number; voids?: Vec2[][] | null },
 ): Vec2[] {
   const margin = opts?.margin ?? 16;
   const minSep = opts?.minSep ?? 40;
   const minSep2 = minSep * minSep;
-  const solid = holes.filter((h) => isSolidHoleSite(h, vertices, margin * 0.6));
+  const voids = opts?.voids ?? null;
+  const solid = holes.filter((h) => isSolidHoleSite(h, vertices, margin * 0.6, voids));
   if (solid.length < holes.length || solid.length === 0) {
     return placeHolesInSolid(vertices, Math.max(holes.length, 3), opts);
   }

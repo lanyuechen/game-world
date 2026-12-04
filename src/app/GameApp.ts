@@ -8,6 +8,7 @@ import {
   drawLockIcon,
   drawMusicNoteIcon,
   drawPaperBackground,
+  drawBackIcon,
   drawPauseIcon,
   drawPlusIcon,
   drawRefreshIcon,
@@ -27,6 +28,7 @@ import {
   holeSprite,
   levelTagSprite,
   lockedBinSprite,
+  playFieldFrameSprite,
   playFieldSprite,
   progressFillSprite,
   progressTrackSprite,
@@ -48,8 +50,27 @@ import {
   introDelayAt,
   introPose,
 } from '../ui/motion';
-import { getLevel, levelCount } from '../game/LevelCatalog';
+import { getLevel, getTestLevel, levelCount } from '../game/LevelCatalog';
 import { GameSession } from '../game/GameSession';
+import {
+  cellKey,
+  designToShapeDef,
+  emptyDesign,
+  findDuplicateDesign,
+  parseCellKey,
+  type DesignTool,
+  type ShapeDesign,
+} from '../design/model';
+import {
+  clearDraft,
+  deleteDesign,
+  downloadLibraryJson,
+  saveDraft,
+  undeleteDesign,
+  upsertCustomDesign,
+} from '../design/store';
+import { allDesigns, allShapes, getDesign, SHAPE_UNIT } from '../shapes/library';
+import { paintShapePreview, shapeLocalBBox } from '../shapes/previewPaint';
 import {
   claimSidebarGift,
   getPropCount,
@@ -82,7 +103,12 @@ import {
 } from '../audio/Audio';
 import { track } from '../analytics/track';
 import type { AdPlacement, PropKind, ScreenId } from '../types';
-import { SCREW_HOLE_RADIUS, SCREW_RADIUS, type RuntimeScrew } from '../physics/ScrewWorld';
+import {
+  SCREW_HOLE_RADIUS,
+  SCREW_RADIUS,
+  type RuntimeBoard,
+  type RuntimeScrew,
+} from '../physics/ScrewWorld';
 import {
   LAYOUT,
   VIEW_H,
@@ -115,7 +141,8 @@ type DialogId =
   | 'propConfirm'
   | 'propOffer'
   | 'fail'
-  | 'sidebar';
+  | 'sidebar'
+  | 'designDelete';
 
 type DialogState = {
   id: DialogId;
@@ -148,6 +175,42 @@ export class GameApp {
   offsetX = 0;
   offsetY = 0;
   levelsPage = 0;
+  /** Vertical scroll offset on the shapes gallery (design px). */
+  shapesScrollY = 0;
+  /** Max scroll computed while drawing shapes (for drag clamp). */
+  private shapesScrollMax = 0;
+  /** Drag-to-scroll on shapes gallery. */
+  private shapesDrag: { y: number; scroll: number; moved: boolean } | null = null;
+  /** Level-design draft (grid wood + nails). */
+  private designDraft: ShapeDesign = emptyDesign();
+  private designTool: DesignTool = 'board';
+  /** Grid rect in design pixels (set while drawing). */
+  private designGridRect = { x: 0, y: 0, w: 0, h: 0, cell: 0 };
+  /** Horizontal works strip rect (set while drawing). */
+  private designWorksRect = { x: 0, y: 0, w: 0, h: 0 };
+  /** Works strip horizontal scroll. */
+  private designWorksScrollX = 0;
+  private designWorksScrollMax = 0;
+  /** Drag on works strip: horizontal scroll + tap-to-select. */
+  private designWorksDrag: {
+    x: number;
+    y: number;
+    scroll: number;
+    moved: boolean;
+  } | null = null;
+  /** Hit targets for works strip items (design coords, after scroll). */
+  private designWorksHits: Array<{ id: string; x: number; y: number; w: number; h: number }> =
+    [];
+  /** Long-press on a work thumb → delete confirm. */
+  private designWorksLongPress: {
+    id: string;
+    timer: ReturnType<typeof setTimeout>;
+    fired: boolean;
+  } | null = null;
+  /** Pending delete target for designDelete dialog. */
+  private designDeleteTarget: { id: string; name: string } | null = null;
+  /** Board paint stroke: first cell decides fill vs erase. */
+  private designStroke: { fill: boolean; lastKey: string | null } | null = null;
   /** Button press juice: id → elapsed seconds since tap. */
   private btnPulse = new Map<string, number>();
   /** Elapsed intro time; `null` when play UI has finished falling in. */
@@ -156,6 +219,20 @@ export class GameApp {
   private introLandIdx = 0;
   /** Staggered land times (seconds) matching the intro wave. */
   private static readonly INTRO_LAND_BEATS = [0.14, 0.28, 0.42, 0.56, 0.7, 0.84];
+  /**
+   * Per-layer fade-in when a deeper stack enters the visible window
+   * after the front boards clear (0 → 1).
+   */
+  private layerReveal = new Map<number, number>();
+  private layerRevealDrawMax = -1;
+  /** Ghost → wood color + nail fade when a layer enters the playable window. */
+  private layerAwaken = new Map<number, number>();
+  private layerAwakenPlayMax = -1;
+  private layerRevealArmed = false;
+  private static readonly LAYER_REVEAL_DUR = 0.85;
+  private static readonly LAYER_AWAKEN_DUR = 0.95;
+  /** Debug: paint Matter collision parts over boards (check spawn overlaps). */
+  private static readonly DEBUG_BOARD_COLLISION = true;
   /** Home-screen BGM autoplay retry accumulator. */
   private homeBgmRetryT = 0;
   /** Active volume-slider drag (survives button rebuild each frame). */
@@ -177,6 +254,28 @@ export class GameApp {
     const platform = getPlatform();
     if (platform.name === 'browser' && typeof window !== 'undefined') {
       window.addEventListener('resize', () => this.resize());
+      window.addEventListener(
+        'wheel',
+        (e) => {
+          if (this.screen === 'shapes') {
+            e.preventDefault();
+            this.shapesScrollY = Math.max(
+              0,
+              Math.min(this.shapesScrollMax, this.shapesScrollY + e.deltaY),
+            );
+            return;
+          }
+          if (this.screen === 'design') {
+            e.preventDefault();
+            const dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+            this.designWorksScrollX = Math.max(
+              0,
+              Math.min(this.designWorksScrollMax, this.designWorksScrollX + dx),
+            );
+          }
+        },
+        { passive: false },
+      );
     }
     if (platform.onPointer) {
       platform.onPointer(canvas, (ev) => this.onPointerPhase(ev.phase, ev.clientX, ev.clientY));
@@ -306,6 +405,185 @@ export class GameApp {
   onPointerPhase(phase: 'down' | 'move' | 'up', clientX: number, clientY: number) {
     const { x, y } = this.toLocal(clientX, clientY);
 
+    // Shapes gallery: drag to scroll; tap (no drag) fires buttons on up.
+    if (this.screen === 'shapes') {
+      if (phase === 'down') {
+        unlockAudio();
+        this.shapesDrag = { y, scroll: this.shapesScrollY, moved: false };
+        return;
+      }
+      if (phase === 'move' && this.shapesDrag) {
+        const dy = y - this.shapesDrag.y;
+        if (Math.abs(dy) > 8) this.shapesDrag.moved = true;
+        this.shapesScrollY = Math.max(
+          0,
+          Math.min(this.shapesScrollMax, this.shapesDrag.scroll - dy),
+        );
+        return;
+      }
+      if (phase === 'up') {
+        const drag = this.shapesDrag;
+        this.shapesDrag = null;
+        if (drag && !drag.moved) {
+          for (let i = this.buttons.length - 1; i >= 0; i--) {
+            const b = this.buttons[i];
+            if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+              this.triggerBtnPulse(b.id);
+              sfxUi();
+              getPlatform().vibrate(12);
+              b.onClick();
+              return;
+            }
+          }
+        }
+        return;
+      }
+    }
+
+    // Level design: works strip scroll/select/long-press, then paint board / nails.
+    if (this.screen === 'design') {
+      // Modal absorbs input (delete confirm).
+      if (this.dialog?.id === 'designDelete') {
+        if (phase === 'down') {
+          unlockAudio();
+          for (let i = this.buttons.length - 1; i >= 0; i--) {
+            const b = this.buttons[i];
+            if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+              this.triggerBtnPulse(b.id);
+              sfxUi();
+              getPlatform().vibrate(12);
+              b.onClick();
+              return;
+            }
+          }
+          if (this.overlayMaskDismiss && this.overlayPanel) {
+            const p = this.overlayPanel;
+            const inside =
+              x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h;
+            if (!inside) this.overlayMaskDismiss();
+          }
+        }
+        return;
+      }
+
+      const wr = this.designWorksRect;
+      const inWorks =
+        wr.w > 0 && x >= wr.x && x <= wr.x + wr.w && y >= wr.y && y <= wr.y + wr.h;
+
+      if (phase === 'down') {
+        unlockAudio();
+        if (inWorks) {
+          this.designWorksDrag = {
+            x,
+            y,
+            scroll: this.designWorksScrollX,
+            moved: false,
+          };
+          this.designStroke = null;
+          this.clearDesignWorksLongPress();
+          let hitId: string | null = null;
+          for (let i = this.designWorksHits.length - 1; i >= 0; i--) {
+            const h = this.designWorksHits[i];
+            if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) {
+              hitId = h.id;
+              break;
+            }
+          }
+          if (hitId && hitId !== '__new__') {
+            const id = hitId;
+            const timer = setTimeout(() => {
+              if (!this.designWorksLongPress || this.designWorksLongPress.id !== id) return;
+              if (this.designWorksDrag?.moved) return;
+              this.designWorksLongPress.fired = true;
+              this.openDesignDeleteConfirm(id);
+            }, 480);
+            this.designWorksLongPress = { id, timer, fired: false };
+          }
+          return;
+        }
+        for (let i = this.buttons.length - 1; i >= 0; i--) {
+          const b = this.buttons[i];
+          if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+            this.triggerBtnPulse(b.id);
+            sfxUi();
+            getPlatform().vibrate(12);
+            b.onClick();
+            return;
+          }
+        }
+        const hit = this.designHitCell(x, y);
+        if (!hit) return;
+        if (this.designTool === 'nail') {
+          this.toggleDesignNail(hit.gx, hit.gy);
+          sfxTap();
+          getPlatform().vibrate(10);
+          return;
+        }
+        const key = cellKey(hit.gx, hit.gy);
+        const fill = !this.designDraft.cells.includes(key);
+        this.designStroke = { fill, lastKey: key };
+        this.applyDesignBoardCell(hit.gx, hit.gy, fill);
+        sfxTap();
+        getPlatform().vibrate(8);
+        return;
+      }
+      if (phase === 'move') {
+        if (this.designWorksDrag) {
+          const dx = x - this.designWorksDrag.x;
+          if (Math.abs(dx) > 8 || Math.abs(y - this.designWorksDrag.y) > 8) {
+            this.designWorksDrag.moved = true;
+            this.clearDesignWorksLongPress();
+          }
+          this.designWorksScrollX = Math.max(
+            0,
+            Math.min(this.designWorksScrollMax, this.designWorksDrag.scroll - dx),
+          );
+          return;
+        }
+        if (this.designTool !== 'board' || !this.designStroke) return;
+        const hit = this.designHitCell(x, y);
+        if (!hit) return;
+        const key = cellKey(hit.gx, hit.gy);
+        if (key === this.designStroke.lastKey) return;
+        const prev = this.designStroke.lastKey
+          ? parseCellKey(this.designStroke.lastKey)
+          : null;
+        if (prev) {
+          this.applyDesignStrokeLine(
+            prev.gx,
+            prev.gy,
+            hit.gx,
+            hit.gy,
+            this.designStroke.fill,
+          );
+        } else {
+          this.applyDesignBoardCell(hit.gx, hit.gy, this.designStroke.fill);
+        }
+        this.designStroke.lastKey = key;
+        return;
+      }
+      if (phase === 'up') {
+        const worksDrag = this.designWorksDrag;
+        const longPress = this.designWorksLongPress;
+        const longFired = !!longPress?.fired;
+        this.designWorksDrag = null;
+        this.designStroke = null;
+        this.clearDesignWorksLongPress();
+        if (worksDrag && !worksDrag.moved && !longFired) {
+          for (let i = this.designWorksHits.length - 1; i >= 0; i--) {
+            const h = this.designWorksHits[i];
+            if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) {
+              this.selectDesignWork(h.id);
+              sfxUi();
+              getPlatform().vibrate(12);
+              return;
+            }
+          }
+        }
+        return;
+      }
+    }
+
     if (phase === 'move') {
       if (this.sliderDrag) this.sliderDrag.onHitX(x);
       return;
@@ -417,9 +695,13 @@ export class GameApp {
       if (after) this.dialogAfterClose = after;
       return;
     }
+    const closingId = this.dialog.id;
     this.dialog.phase = 'out';
     this.dialog.t = 0;
-    this.dialogAfterClose = after ?? null;
+    this.dialogAfterClose = () => {
+      if (closingId === 'designDelete') this.designDeleteTarget = null;
+      after?.();
+    };
   }
 
   private clearDialog() {
@@ -468,22 +750,153 @@ export class GameApp {
   }
 
   startLevel(index: number) {
+    this.beginPlay(index, () => getLevel(index));
+  }
+
+  /** Home entry: dense dynamic test level (not the campaign L1). */
+  startTestLevel() {
+    this.beginPlay(1, () => getTestLevel());
+  }
+
+  private beginPlay(index: number, load: () => ReturnType<typeof getLevel>) {
     this.session?.destroy();
+    this.session = null;
     this.levelIndex = index;
     this.resize();
-    const level = getLevel(index);
-    const safeTop = this.designSafeTop();
-    this.session = new GameSession(level, VIEW_W, VIEW_H, safeTop);
+    let level;
+    try {
+      level = load();
+    } catch (err) {
+      console.error(err);
+      this.showToast('无法生成关卡，请先在关卡设计里保存木板');
+      this.screen = 'home';
+      return;
+    }
+    try {
+      const safeTop = this.designSafeTop();
+      this.session = new GameSession(level, VIEW_W, VIEW_H, safeTop);
+    } catch (err) {
+      console.error(err);
+      this.showToast('关卡加载失败');
+      this.screen = 'home';
+      return;
+    }
     this.screen = 'play';
     this.failAnnounced = false;
     this.clearDialog();
     this.doubleRewardAvailable = true;
     this.playIntroT = 0;
     this.introLandIdx = 0;
+    this.layerReveal.clear();
+    this.layerRevealDrawMax = -1;
+    this.layerAwaken.clear();
+    this.layerAwakenPlayMax = -1;
+    this.layerRevealArmed = false;
     unlockAudio();
     sfxIntroWhoosh();
     this.warmPlaySprites();
-    track('level_start', { index });
+    track('level_start', { index, test: level.id === 'TEST' });
+  }
+
+  /** Advance deeper-layer fade-ins after the front stack clears. */
+  private updateLayerReveal(dt: number) {
+    const s = this.session;
+    if (!s || this.screen !== 'play') return;
+    const stackFront = s.world.minAliveLayer();
+    const playMax = stackFront + s.visibleLayerWindow - 1;
+    const showGhost = remote.ghostLayerEnabled !== false;
+    const drawMax = showGhost ? playMax + 1 : playMax;
+
+    if (!this.layerRevealArmed) {
+      // Seed currently visible layers as fully shown (no fade on level start / intro).
+      for (let L = stackFront; L <= drawMax; L++) this.layerReveal.set(L, 1);
+      for (let L = stackFront; L <= playMax; L++) this.layerAwaken.set(L, 1);
+      this.layerRevealDrawMax = drawMax;
+      this.layerAwakenPlayMax = playMax;
+      if (this.playIntroT == null) this.layerRevealArmed = true;
+      return;
+    }
+
+    for (let L = stackFront; L <= drawMax; L++) {
+      if (L > this.layerRevealDrawMax || !this.layerReveal.has(L)) {
+        this.layerReveal.set(L, 0);
+      }
+    }
+    this.layerRevealDrawMax = Math.max(this.layerRevealDrawMax, drawMax);
+
+    // Ghost (or hidden) → playable: start gray→wood + nail fade.
+    for (let L = stackFront; L <= playMax; L++) {
+      if (L > this.layerAwakenPlayMax || !this.layerAwaken.has(L)) {
+        this.layerAwaken.set(L, 0);
+      }
+    }
+    this.layerAwakenPlayMax = Math.max(this.layerAwakenPlayMax, playMax);
+
+    const revealStep = dt / GameApp.LAYER_REVEAL_DUR;
+    for (const [L, t] of [...this.layerReveal]) {
+      if (L < stackFront || L > drawMax) {
+        this.layerReveal.delete(L);
+        continue;
+      }
+      if (t < 1) this.layerReveal.set(L, Math.min(1, t + revealStep));
+    }
+
+    const awakenStep = dt / GameApp.LAYER_AWAKEN_DUR;
+    for (const [L, t] of [...this.layerAwaken]) {
+      if (L < stackFront || L > playMax) {
+        this.layerAwaken.delete(L);
+        continue;
+      }
+      if (t < 1) this.layerAwaken.set(L, Math.min(1, t + awakenStep));
+    }
+  }
+
+  /** Smoothstep reveal 0..1 and slight float-up offset for a board layer. */
+  private layerRevealPose(layer: number): { alpha: number; dy: number } {
+    const t = this.layerReveal.get(layer) ?? 1;
+    const ease = t * t * (3 - 2 * t);
+    return { alpha: ease, dy: (1 - ease) * 18 };
+  }
+
+  /** 0 = still gray silhouette; 1 = full wood + nails. */
+  private layerAwakenEase(layer: number): number {
+    const t = this.layerAwaken.get(layer) ?? 1;
+    return t * t * (3 - 2 * t);
+  }
+
+  /** Overlay Matter part polygons (debug: front layer only, gray fill). */
+  private drawBoardCollisionDebug(
+    ctx: CanvasRenderingContext2D,
+    boards: RuntimeBoard[],
+  ) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(90, 90, 90, 0.5)';
+    ctx.strokeStyle = 'rgba(30, 30, 30, 0.9)';
+    ctx.lineWidth = 1.25;
+    for (const b of boards) {
+      const body = b.body;
+      // Compound: parts[0] is the parent; only child convex parts collide.
+      const parts = body.parts.length > 1 ? body.parts.slice(1) : [body];
+      for (const part of parts) {
+        const verts = part.vertices;
+        if (!verts || verts.length < 3) continue;
+        let area = 0;
+        for (let i = 0; i < verts.length; i++) {
+          const j = (i + 1) % verts.length;
+          area += verts[i].x * verts[j].y - verts[j].x * verts[i].y;
+        }
+        if (Math.abs(area) < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(verts[0].x, verts[0].y);
+        for (let i = 1; i < verts.length; i++) {
+          ctx.lineTo(verts[i].x, verts[i].y);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
   }
 
   /** Bake crayon sprites once per level — runtime only blits textures. */
@@ -535,6 +948,7 @@ export class GameApp {
         b.holesBodyLocal,
         SCREW_HOLE_RADIUS,
         b.layer,
+        b.voidsBodyLocal,
       );
       boardSprite(
         b.id,
@@ -544,9 +958,19 @@ export class GameApp {
         b.holesBodyLocal,
         SCREW_HOLE_RADIUS,
         b.layer,
+        b.voidsBodyLocal,
       );
       // Ghost boards: solid silhouette — no punched seats
-      boardSprite(b.id, b.outlineBodyLocal, 'gray', b.seed, [], 0, b.layer);
+      boardSprite(
+        b.id,
+        b.outlineBodyLocal,
+        'gray',
+        b.seed,
+        [],
+        0,
+        b.layer,
+        b.voidsBodyLocal,
+      );
     }
 
     for (const sc of s.world.screws.values()) {
@@ -653,6 +1077,9 @@ export class GameApp {
         this.playIntroT = null;
       }
     }
+    if (this.screen === 'play' && this.session) {
+      this.updateLayerReveal(dt);
+    }
     if (this.screen === 'play' && this.session && !this.dialog && this.playIntroT == null) {
       const prev = this.session.status;
       this.session.update(dt);
@@ -694,6 +1121,13 @@ export class GameApp {
         this.drawSidebarOverlay();
       }
     } else if (this.screen === 'levels') this.drawLevels(safeTop);
+    else if (this.screen === 'design') {
+      this.drawDesign(safeTop);
+      if (this.dialog?.id === 'designDelete') {
+        this.buttons = [];
+        this.drawDesignDeleteOverlay();
+      }
+    } else if (this.screen === 'shapes') this.drawShapes(safeTop);
     else if (this.screen === 'play') {
       this.drawPlay(safeTop);
       if (this.dialog) {
@@ -785,6 +1219,28 @@ export class GameApp {
     ctx.restore();
   }
 
+  /** Top-left circular back (same chrome as pause). */
+  private addCornerBackBtn(top: number, onClick: () => void, id = 'corner_back') {
+    const d = LAYOUT.cornerBtnR * 2;
+    const x = LAYOUT.sidePad;
+    const y = top + LAYOUT.topRowPad;
+    const cx = x + d / 2;
+    const cy = y + d / 2;
+    this.withBtnJuice(id, x, y, d, d, () => {
+      drawSpriteAt(this.ctx, circleBtnSprite(d, id), x, y);
+      drawBackIcon(this.ctx, cx, cy, 26);
+    });
+    this.buttons.push({
+      id,
+      x,
+      y,
+      w: d,
+      h: d,
+      label: '',
+      onClick,
+    });
+  }
+
   addBtn(
     partial: Omit<Button, 'onClick'> & { onClick: () => void },
     opts?: { fill?: string; fontSize?: number },
@@ -817,7 +1273,7 @@ export class GameApp {
 
     // Title → last button as one block; pin its midpoint to the screen midpoint.
     const titleHalf = titleSize * 0.5;
-    const blockH = titleHalf + titleToSub + subSize * 0.5 + subToBtn + btnH * 3 + btnGap * 2;
+    const blockH = titleHalf + titleToSub + subSize * 0.5 + subToBtn + btnH * 4 + btnGap * 3;
     // Use full canvas center (not safe-only) so it doesn't sit optically high on tall phones.
     const midY = VIEW_H * 0.5;
     let titleY = midY - blockH / 2 + titleHalf;
@@ -875,7 +1331,7 @@ export class GameApp {
       w: btnW,
       h: btnH,
       label: '开始游戏',
-      onClick: () => this.startLevel(Math.min(loadSave().unlocked, levelCount())),
+      onClick: () => this.startTestLevel(),
     });
     this.addBtn({
       id: 'levels',
@@ -898,6 +1354,657 @@ export class GameApp {
       label: '设置',
       onClick: () => {
         this.openDialog('settings');
+      },
+    });
+    this.addBtn({
+      id: 'design',
+      x: btnX,
+      y: playY + 3 * (btnH + btnGap),
+      w: btnW,
+      h: btnH,
+      label: '关卡设计',
+      onClick: () => {
+        this.clearDialog();
+        this.resetDesignEditor();
+        this.screen = 'design';
+      },
+    });
+  }
+
+  /** Fresh blank editor (also used when leaving the design screen). */
+  private resetDesignEditor() {
+    this.designDraft = emptyDesign();
+    this.designTool = 'board';
+    this.designStroke = null;
+    this.designWorksDrag = null;
+    this.designWorksScrollX = 0;
+    this.clearDesignWorksLongPress();
+    clearDraft();
+  }
+
+  /** Persist draft after edits. */
+  private commitDesignDraft() {
+    saveDraft(this.designDraft);
+  }
+
+  private designHitCell(x: number, y: number): { gx: number; gy: number } | null {
+    const g = this.designGridRect;
+    if (g.cell <= 0) return null;
+    if (x < g.x || y < g.y || x >= g.x + g.w || y >= g.y + g.h) return null;
+    const gx = Math.floor((x - g.x) / g.cell);
+    const gy = Math.floor((y - g.y) / g.cell);
+    const n = this.designDraft.gridSize;
+    if (gx < 0 || gy < 0 || gx >= n || gy >= n) return null;
+    return { gx, gy };
+  }
+
+  private applyDesignBoardCell(gx: number, gy: number, fill: boolean) {
+    const key = cellKey(gx, gy);
+    const cells = new Set(this.designDraft.cells);
+    const nails = new Set(this.designDraft.nails);
+    if (fill) cells.add(key);
+    else {
+      cells.delete(key);
+      nails.delete(key);
+    }
+    this.designDraft.cells = [...cells];
+    this.designDraft.nails = [...nails];
+    this.commitDesignDraft();
+  }
+
+  /**
+   * Stroke from last cell → current. When the pointer crosses a grid corner,
+   * only the diagonal cells would otherwise light up — also paint the two
+   * orthogonal bridges so wood stays 4-connected (no corner-only touch).
+   */
+  private applyDesignStrokeLine(
+    gx0: number,
+    gy0: number,
+    gx1: number,
+    gy1: number,
+    fill: boolean,
+  ) {
+    let x = gx0;
+    let y = gy0;
+    const dx = Math.abs(gx1 - gx0);
+    const dy = Math.abs(gy1 - gy0);
+    const sx = gx0 < gx1 ? 1 : -1;
+    const sy = gy0 < gy1 ? 1 : -1;
+    let err = dx - dy;
+    // Start already painted on pointer-down; walk until we reach the new cell.
+    while (x !== gx1 || y !== gy1) {
+      const e2 = 2 * err;
+      const stepX = e2 > -dy;
+      const stepY = e2 < dx;
+      if (stepX && stepY) {
+        // Corner cross: fill both side cells so we never leave a diagonal pinch.
+        this.applyDesignBoardCell(x + sx, y, fill);
+        this.applyDesignBoardCell(x, y + sy, fill);
+      }
+      if (stepX) {
+        err -= dy;
+        x += sx;
+      }
+      if (stepY) {
+        err += dx;
+        y += sy;
+      }
+      this.applyDesignBoardCell(x, y, fill);
+    }
+  }
+
+  private toggleDesignNail(gx: number, gy: number) {
+    const key = cellKey(gx, gy);
+    if (!this.designDraft.cells.includes(key)) {
+      this.showToast('请先画木板');
+      return;
+    }
+    const nails = new Set(this.designDraft.nails);
+    if (nails.has(key)) nails.delete(key);
+    else nails.add(key);
+    this.designDraft.nails = [...nails];
+    this.commitDesignDraft();
+  }
+
+  /** Load a library / saved design into the editor (keeps same id for in-place save). */
+  private selectDesignWork(id: string) {
+    if (id === '__new__') {
+      this.designDraft = emptyDesign();
+      this.commitDesignDraft();
+      this.designTool = 'board';
+      this.showToast('新建木板');
+      return;
+    }
+    const design = getDesign(id);
+    if (!design) {
+      this.showToast('无法载入该形状');
+      return;
+    }
+    this.designDraft = {
+      ...design,
+      cells: [...design.cells],
+      nails: [...design.nails],
+    };
+    this.commitDesignDraft();
+    this.designTool = 'board';
+    this.showToast(`编辑：${design.name}`);
+  }
+
+  /** Persist current grid design; updates the selected shape in place by id. */
+  private saveDesign() {
+    if (this.designDraft.cells.length === 0) {
+      this.showToast('请先绘制木板');
+      return;
+    }
+    if (this.designDraft.nails.length === 0) {
+      this.showToast('请至少放一颗钉子');
+      return;
+    }
+    const compiled = designToShapeDef(this.designDraft);
+    if (!compiled) {
+      this.showToast('图形无效（需连通木板）');
+      return;
+    }
+    // Keep original id when editing an existing work; only mint id for brand-new drafts.
+    let id = this.designDraft.id;
+    const isNew = !id || id.startsWith('draft_');
+    if (isNew) id = `shape_${Date.now()}`;
+    const name =
+      !this.designDraft.name || this.designDraft.name.startsWith('未命名')
+        ? `作品·${this.designDraft.nails.length}钉`
+        : this.designDraft.name;
+    const design: ShapeDesign = {
+      ...this.designDraft,
+      id,
+      name,
+      updatedAt: Date.now(),
+    };
+    const dup = findDuplicateDesign(design, allDesigns());
+    if (dup) {
+      this.showToast(`已存在相同形状：${dup.name}`);
+      return;
+    }
+    undeleteDesign(design.id);
+    upsertCustomDesign(design);
+    this.showToast(isNew ? `已保存：${design.name}` : `已更新：${design.name}`);
+    // Jump to a blank canvas so the next shape can be drawn immediately.
+    this.designDraft = emptyDesign();
+    this.commitDesignDraft();
+    this.designTool = 'board';
+    this.designStroke = null;
+  }
+
+  private clearDesignWorksLongPress() {
+    if (this.designWorksLongPress) {
+      clearTimeout(this.designWorksLongPress.timer);
+      this.designWorksLongPress = null;
+    }
+  }
+
+  /** Manual export of merged shapes → library.json download. */
+  private exportLibraryJson() {
+    if (getPlatform().name !== 'browser') {
+      this.showToast('请在网页端导出');
+      return;
+    }
+    if (!downloadLibraryJson(allDesigns())) {
+      this.showToast('导出失败');
+      return;
+    }
+    this.showToast('已导出 library.json');
+  }
+
+  private openDesignDeleteConfirm(id: string) {
+    const design = getDesign(id);
+    if (!design) {
+      this.showToast('图形不存在');
+      return;
+    }
+    this.designDeleteTarget = { id: design.id, name: design.name };
+    getPlatform().vibrate(25);
+    sfxUi();
+    this.openDialog('designDelete');
+  }
+
+  private confirmDeleteDesign() {
+    const target = this.designDeleteTarget;
+    this.designDeleteTarget = null;
+    if (!target) {
+      this.closeDialog();
+      return;
+    }
+    deleteDesign(target.id);
+    if (this.designDraft.id === target.id) {
+      this.designDraft = emptyDesign();
+      this.commitDesignDraft();
+    }
+    this.closeDialog();
+    this.showToast(`已删除：${target.name}`);
+  }
+
+  private drawDesignDeleteOverlay() {
+    const target = this.designDeleteTarget;
+    this.dialogShell(
+      {
+        w: 520,
+        h: 320,
+        title: '删除图形',
+        dismissible: true,
+      },
+      (panel) => {
+        const cx = panel.x + panel.w / 2;
+        drawCrayonText(
+          this.ctx,
+          target ? `确定删除「${target.name}」？` : '确定删除？',
+          cx,
+          panel.y + 140,
+          { size: 26, color: '#6B4E32' },
+        );
+        drawCrayonText(this.ctx, '仅更新本地缓存，发版请点导出', cx, panel.y + 180, {
+          size: 18,
+          color: '#8B5A2B',
+        });
+        const btnW = 160;
+        const btnH = 64;
+        const gap = 24;
+        const y = panel.y + panel.h - 100;
+        this.addBtn({
+          id: 'design_del_cancel',
+          x: cx - btnW - gap / 2,
+          y,
+          w: btnW,
+          h: btnH,
+          label: '取消',
+          onClick: () => {
+            this.designDeleteTarget = null;
+            this.closeDialog();
+          },
+        });
+        this.addBtn(
+          {
+            id: 'design_del_ok',
+            x: cx + gap / 2,
+            y,
+            w: btnW,
+            h: btnH,
+            label: '删除',
+            onClick: () => this.confirmDeleteDesign(),
+          },
+          { fill: '#E8A090' },
+        );
+      },
+    );
+  }
+
+  /** Grid editor: edit grid → works strip → board/nail → back/save/delete. */
+  drawDesign(top: number) {
+    const ctx = this.ctx;
+    const bottom = this.designSafeBottom();
+    this.addCornerBackBtn(top, () => {
+      this.resetDesignEditor();
+      this.screen = 'home';
+    }, 'design_back');
+    drawCrayonText(ctx, '关卡设计', VIEW_W / 2, top + 32, { size: 30 });
+    drawCrayonText(
+      ctx,
+      `${this.designDraft.name || '未命名'} · 木板${this.designDraft.cells.length} · 钉${this.designDraft.nails.length}`,
+      VIEW_W / 2,
+      top + 54,
+      { size: 14, color: '#6B4E32' },
+    );
+
+    const sidePad = 24;
+    const pad = 20;
+    const actionH = 56;
+    const toolH = 44;
+    const worksH = 118;
+    const gap = 10;
+
+    // Bottom-up: actions → works → tools(木板/钉子/清空) → grid
+    const actionY = VIEW_H - bottom - actionH - 12;
+    const worksY = actionY - worksH - gap;
+    const toolY = worksY - toolH - gap;
+    const gridTop = top + 68;
+    const gridBottom = toolY - gap;
+
+    const n = this.designDraft.gridSize;
+    const maxW = VIEW_W - sidePad * 2;
+    const maxH = Math.max(100, gridBottom - gridTop);
+    const cell = Math.floor(Math.min(maxW / n, maxH / n));
+    const gridW = cell * n;
+    const gridH = cell * n;
+    const gridX = (VIEW_W - gridW) / 2;
+    const gridY = gridTop + Math.max(0, (maxH - gridH) / 2);
+    this.designGridRect = { x: gridX, y: gridY, w: gridW, h: gridH, cell };
+
+    // —— Editor grid: same hand-drawn play-field frame as in-game ——
+    const framePad = 14;
+    const frameX = gridX - framePad;
+    const frameY = gridY - framePad;
+    const frameW = gridW + framePad * 2;
+    const frameH = gridH + framePad * 2;
+    drawSpriteAt(ctx, playFieldFrameSprite(frameW, frameH), frameX, frameY);
+
+    const previewShape = designToShapeDef(this.designDraft);
+    if (previewShape) {
+      ctx.save();
+      roundRectPath(ctx, frameX + 4, frameY + 4, frameW - 8, frameH - 8, 16);
+      ctx.clip();
+      const fit = cell / SHAPE_UNIT;
+      const liveKey = `design-live:${hashStr(
+        `${this.designDraft.cells.join(';')}|${this.designDraft.nails.join(';')}`,
+      )}`;
+      paintShapePreview(
+        ctx,
+        previewShape,
+        gridX + gridW / 2,
+        gridY + gridH / 2,
+        fit,
+        { cacheKey: liveKey, layer: 0, centerOnBBox: false },
+      );
+      ctx.restore();
+    }
+
+    // Mark selected cells (on top of preview) so paint vs empty is obvious.
+    ctx.save();
+    ctx.fillStyle = 'rgba(60, 36, 16, 0.22)';
+    for (const key of this.designDraft.cells) {
+      const { gx, gy } = parseCellKey(key);
+      ctx.fillRect(gridX + gx * cell, gridY + gy * cell, cell, cell);
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(107, 78, 50, 0.28)';
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= n; i++) {
+      const x = gridX + i * cell;
+      const y = gridY + i * cell;
+      ctx.beginPath();
+      ctx.moveTo(x, gridY);
+      ctx.lineTo(x, gridY + gridH);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(gridX, y);
+      ctx.lineTo(gridX + gridW, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // —— Tools under editor, above works: 木板/钉子 靠左，清空靠右 ——
+    const toolW = 110;
+    const toolGap = 10;
+    const clearW = 110;
+    this.addBtn(
+      {
+        id: 'tool_board',
+        x: pad,
+        y: toolY,
+        w: toolW,
+        h: toolH,
+        label: '木板',
+        onClick: () => {
+          this.designTool = 'board';
+        },
+      },
+      {
+        fill: this.designTool === 'board' ? '#E8C07A' : undefined,
+        fontSize: 22,
+      },
+    );
+    this.addBtn(
+      {
+        id: 'tool_nail',
+        x: pad + toolW + toolGap,
+        y: toolY,
+        w: toolW,
+        h: toolH,
+        label: '钉子',
+        onClick: () => {
+          this.designTool = 'nail';
+        },
+      },
+      {
+        fill: this.designTool === 'nail' ? '#E8C07A' : undefined,
+        fontSize: 22,
+      },
+    );
+    this.addBtn(
+      {
+        id: 'design_clear',
+        x: VIEW_W - pad - clearW,
+        y: toolY,
+        w: clearW,
+        h: toolH,
+        label: '清空',
+        onClick: () => {
+          this.designDraft = {
+            ...this.designDraft,
+            cells: [],
+            nails: [],
+          };
+          this.commitDesignDraft();
+          this.showToast('已清空画板');
+        },
+      },
+      { fontSize: 22 },
+    );
+
+    // —— Works strip (below tools); tap=edit, long-press=delete ——
+    const worksPad = 16;
+    this.designWorksRect = { x: 0, y: worksY, w: VIEW_W, h: worksH };
+    ctx.save();
+    ctx.fillStyle = 'rgba(255, 248, 238, 0.55)';
+    ctx.fillRect(0, worksY, VIEW_W, worksH);
+    ctx.restore();
+    drawCrayonText(ctx, '点选编辑 · 长按删除', VIEW_W / 2, worksY + worksH - 10, {
+      size: 12,
+      color: '#8B5A2B',
+    });
+
+    const shapes = allShapes();
+    const thumbSize = 88;
+    const thumbW = thumbSize;
+    const thumbH = thumbSize;
+    const thumbGap = 10;
+    const newW = thumbSize;
+    const contentW = worksPad + newW + thumbGap + shapes.length * (thumbW + thumbGap);
+    this.designWorksScrollMax = Math.max(0, contentW - VIEW_W + worksPad);
+    this.designWorksScrollX = Math.max(
+      0,
+      Math.min(this.designWorksScrollMax, this.designWorksScrollX),
+    );
+    const scrollX = this.designWorksScrollX;
+    this.designWorksHits = [];
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, worksY, VIEW_W, worksH);
+    ctx.clip();
+
+    const thumbTop = worksY + 6;
+    const previewInset = 10;
+    const labelH = 16;
+    {
+      const x = worksPad - scrollX;
+      const y = thumbTop;
+      const selectedNew =
+        !this.designDraft.id || this.designDraft.id.startsWith('draft_');
+      ctx.save();
+      roundRectPath(ctx, x, y, newW, thumbH, 12);
+      ctx.fillStyle = selectedNew ? 'rgba(232, 192, 122, 0.9)' : 'rgba(255, 252, 246, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = selectedNew ? '#8B5A2B' : 'rgba(107, 78, 50, 0.25)';
+      ctx.lineWidth = selectedNew ? 3 : 1;
+      ctx.stroke();
+      ctx.restore();
+      drawCrayonText(ctx, '+', x + newW / 2, y + thumbH / 2 - 6, { size: 32 });
+      drawCrayonText(ctx, '新建', x + newW / 2, y + thumbH - 14, {
+        size: 13,
+        color: '#6B4E32',
+      });
+      this.designWorksHits.push({ id: '__new__', x, y, w: newW, h: thumbH });
+    }
+
+    shapes.forEach((shape, i) => {
+      const x = worksPad + newW + thumbGap + i * (thumbW + thumbGap) - scrollX;
+      const y = thumbTop;
+      const selected = this.designDraft.id === shape.id;
+      ctx.save();
+      roundRectPath(ctx, x, y, thumbW, thumbH, 12);
+      ctx.fillStyle = selected ? 'rgba(232, 192, 122, 0.85)' : 'rgba(255, 252, 246, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = selected ? '#8B5A2B' : 'rgba(107, 78, 50, 0.22)';
+      ctx.lineWidth = selected ? 3 : 1;
+      ctx.stroke();
+      ctx.restore();
+      // Each preview scales to fit its own card (contain, keep aspect).
+      const box = shapeLocalBBox(shape);
+      const fit = Math.min(
+        (thumbW - previewInset * 2) / Math.max(1, box.w),
+        (thumbH - previewInset * 2 - labelH) / Math.max(1, box.h),
+      );
+      paintShapePreview(ctx, shape, x + thumbW / 2, y + (thumbH - labelH) / 2, fit);
+      drawCrayonText(ctx, shape.name, x + thumbW / 2, y + thumbH - 11, {
+        size: 11,
+        color: '#6B4E32',
+      });
+      this.designWorksHits.push({ id: shape.id, x, y, w: thumbW, h: thumbH });
+    });
+    ctx.restore();
+
+    // —— Bottom row: 导出 / 保存 ——
+    const actionIds: Array<{ id: string; label: string; onClick: () => void }> = [
+      {
+        id: 'design_export',
+        label: '导出',
+        onClick: () => this.exportLibraryJson(),
+      },
+      {
+        id: 'design_save',
+        label: '保存',
+        onClick: () => this.saveDesign(),
+      },
+    ];
+    const actionGap = 10;
+    const actionBtnW =
+      (VIEW_W - pad * 2 - actionGap * (actionIds.length - 1)) / actionIds.length;
+    actionIds.forEach((a, i) => {
+      this.addBtn(
+        {
+          id: a.id,
+          x: pad + i * (actionBtnW + actionGap),
+          y: actionY,
+          w: actionBtnW,
+          h: actionH,
+          label: a.label,
+          onClick: a.onClick,
+        },
+        { fontSize: 22 },
+      );
+    });
+  }
+
+  /** Compact scrollable grid of board templates (in-game crayon look). */
+  drawShapes(top: number) {
+    const ctx = this.ctx;
+    const bottom = this.designSafeBottom();
+    drawCrayonText(ctx, '我的作品', VIEW_W / 2, top + 52, { size: 36 });
+    drawCrayonText(ctx, '点选载入编辑 · 上下滑动', VIEW_W / 2, top + 82, {
+      size: 18,
+      color: '#6B4E32',
+    });
+
+    const shapes = allShapes();
+    const cols = 3;
+    const rows = Math.ceil(shapes.length / cols);
+    const gridPadX = 28;
+    const gridTop = top + 108;
+    const backH = 64;
+    const gridBottom = VIEW_H - bottom - backH - 36;
+    const gap = 14;
+    const cellW = (VIEW_W - gridPadX * 2 - gap * (cols - 1)) / cols;
+    const cellH = 210;
+    const contentH = rows * cellH + Math.max(0, rows - 1) * gap;
+    const viewH = Math.max(1, gridBottom - gridTop);
+    this.shapesScrollMax = Math.max(0, contentH - viewH);
+    this.shapesScrollY = Math.max(0, Math.min(this.shapesScrollMax, this.shapesScrollY));
+    const scroll = this.shapesScrollY;
+
+    const inset = 10;
+    const labelReserve = 18;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, gridTop, VIEW_W, viewH);
+    ctx.clip();
+
+    shapes.forEach((shape, i) => {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const x = gridPadX + col * (cellW + gap);
+      const y = gridTop + row * (cellH + gap) - scroll;
+      if (y + cellH < gridTop || y > gridBottom) return;
+
+      ctx.save();
+      roundRectPath(ctx, x, y, cellW, cellH, 14);
+      ctx.fillStyle = 'rgba(255, 248, 238, 0.55)';
+      ctx.fill();
+      ctx.restore();
+
+      const cx = x + cellW / 2;
+      const cy = y + (cellH - labelReserve) / 2;
+      const box = shapeLocalBBox(shape);
+      const fit = Math.min(
+        (cellW - inset * 2) / Math.max(1, box.w),
+        (cellH - inset * 2 - labelReserve) / Math.max(1, box.h),
+      );
+      paintShapePreview(ctx, shape, cx, cy, fit);
+
+      drawCrayonText(ctx, shape.name, x + cellW / 2, y + cellH - 12, {
+        size: 16,
+        color: '#6B4E32',
+      });
+
+      // Invisible hit target (scroll gallery fires buttons on tap-without-drag).
+      this.buttons.push({
+        id: `shape_open_${shape.id}`,
+        x,
+        y,
+        w: cellW,
+        h: cellH,
+        label: '',
+        onClick: () => {
+          const design = getDesign(shape.id);
+          if (!design) {
+            this.showToast('无法载入该形状');
+            return;
+          }
+          this.designDraft = {
+            ...design,
+            cells: [...design.cells],
+            nails: [...design.nails],
+          };
+          this.commitDesignDraft();
+          this.designTool = 'board';
+          this.shapesDrag = null;
+          this.screen = 'design';
+          this.showToast(`已载入：${design.name}`);
+        },
+      });
+    });
+    ctx.restore();
+
+    this.addBtn({
+      id: 'shapes_back',
+      x: VIEW_W / 2 - 120,
+      y: VIEW_H - bottom - backH - 12,
+      w: 240,
+      h: backH,
+      label: '返回',
+      onClick: () => {
+        this.shapesDrag = null;
+        this.screen = 'design';
       },
     });
   }
@@ -1128,6 +2235,9 @@ export class GameApp {
   }
 
   drawLevels(top: number) {
+    this.addCornerBackBtn(top, () => {
+      this.screen = 'home';
+    }, 'levels_back');
     drawCrayonText(this.ctx, '选择关卡', VIEW_W / 2, 100 + top * 0.15, { size: 40 });
     const save = loadSave();
     const per = 20;
@@ -1177,17 +2287,6 @@ export class GameApp {
       label: '下一页',
       onClick: () => {
         this.levelsPage = Math.min(Math.floor((total - 1) / per), this.levelsPage + 1);
-      },
-    });
-    this.addBtn({
-      id: 'back',
-      x: VIEW_W / 2 - 80,
-      y: VIEW_H - 160,
-      w: 160,
-      h: 64,
-      label: '返回',
-      onClick: () => {
-        this.screen = 'home';
       },
     });
   }
@@ -1439,89 +2538,136 @@ export class GameApp {
 
       const isGhost = layer > playMax;
       const depth = layer - stackFront; // 0 = frontmost
+      const reveal = this.layerRevealPose(layer);
+      const awaken = isGhost ? 0 : this.layerAwakenEase(layer);
 
       for (const b of layerBoards) {
         // Sticker stack: shadow → white torn rim → board (rim sits above shadow)
         const poly = s.world.boardWorldPolygon(b.id);
         const lift = isGhost ? 0.55 : Math.max(0.75, 3.1 - depth * 0.85);
-        const boardAlpha = isGhost
-          ? (remote.ghostLayerOpacity ?? 0.85)
-          : (remote.topOpacity ?? 1);
-        const spr = isGhost
-          ? boardSprite(b.id, b.outlineBodyLocal, 'gray', b.seed, [], 0, b.layer)
-          : boardSprite(
-              b.id,
-              b.outlineBodyLocal,
-              'top',
-              b.seed,
-              b.holesBodyLocal,
-              SCREW_HOLE_RADIUS,
-              b.layer,
-            );
+        const boardAlpha =
+          (isGhost ? (remote.ghostLayerOpacity ?? 0.85) : (remote.topOpacity ?? 1)) *
+          reveal.alpha;
+        if (boardAlpha < 0.02) continue;
+        const boardScale = Math.max(0.35, b.pose.scale);
+        const holeR = SCREW_HOLE_RADIUS * boardScale;
+        const screwR = SCREW_RADIUS * boardScale;
+        const graySpr = boardSprite(
+          b.id,
+          b.outlineBodyLocal,
+          'gray',
+          b.seed,
+          [],
+          0,
+          b.layer,
+          b.voidsBodyLocal,
+        );
+        const woodSpr = boardSprite(
+          b.id,
+          b.outlineBodyLocal,
+          'top',
+          b.seed,
+          b.holesBodyLocal,
+          holeR,
+          b.layer,
+          b.voidsBodyLocal,
+        );
         const bx = b.body.position.x;
-        const by = b.body.position.y;
+        const by = b.body.position.y + reveal.dy;
         const bang = b.body.angle;
 
-        // 1) Soft drop shadow only (temporary board blit casts the blur)
+        const rimPoly =
+          reveal.dy === 0
+            ? poly
+            : poly.map((p) => ({ x: p.x, y: p.y + reveal.dy }));
+        const rimVoids = s.world.boardWorldVoids(b.id).map((vp) =>
+          reveal.dy === 0 ? vp : vp.map((p) => ({ x: p.x, y: p.y + reveal.dy })),
+        );
+        const shadowSpr = awaken >= 0.5 ? woodSpr : graySpr;
+        // 1) Soft drop shadow (once)
         ctx.save();
         ctx.shadowColor = `rgba(18, 10, 6, ${isGhost ? 0.48 : 0.58 + lift * 0.06})`;
         ctx.shadowBlur = 11 + lift * 4.5;
         ctx.shadowOffsetX = 3 + lift * 1.8;
         ctx.shadowOffsetY = 4 + lift * 2.4;
-        drawSprite(ctx, spr, bx, by, { angle: bang, alpha: boardAlpha });
+        drawSprite(ctx, shadowSpr, bx, by, { angle: bang, alpha: boardAlpha });
         ctx.restore();
 
-        // 2) White torn lip above the shadow
+        // 2) White torn lip
         if (poly.length >= 3) {
-          drawTornPaperRim(ctx, poly, {
+          drawTornPaperRim(ctx, rimPoly, {
             seed: b.seed * 13 + 5,
             width: 7 + lift * 0.6,
             color: '#FFFCF6',
-            alpha: isGhost ? 0.85 : 1,
+            alpha: (isGhost ? 0.85 : 1) * boardAlpha,
+            voids: rimVoids,
           });
         }
 
-        // 3) Crisp board on top (no shadow)
-        drawSprite(ctx, spr, bx, by, { angle: bang, alpha: boardAlpha });
+        // 3) Board body — ghost stays gray; playable morphs gray → wood.
+        if (isGhost || awaken < 0.001) {
+          drawSprite(ctx, graySpr, bx, by, { angle: bang, alpha: boardAlpha });
+          continue;
+        }
+        if (awaken < 0.999) {
+          drawSprite(ctx, graySpr, bx, by, {
+            angle: bang,
+            alpha: boardAlpha * (1 - awaken),
+          });
+          drawSprite(ctx, woodSpr, bx, by, {
+            angle: bang,
+            alpha: boardAlpha * awaken,
+          });
+        } else {
+          drawSprite(ctx, woodSpr, bx, by, { angle: bang, alpha: boardAlpha });
+        }
 
-        if (isGhost) continue; // no nails on ghost layer
+        const nailAlpha = boardAlpha * awaken;
+        if (nailAlpha < 0.02) continue;
 
-        const alpha = boardAlpha;
         for (const sc of screwsByBoard.get(b.id) ?? []) {
           const pos = s.world.screwWorldPos(sc.def.id);
           if (!pos) continue;
           const juice = s.rejectDraw(sc.def.id);
           const px = pos.x + juice.ox;
-          const py = pos.y + juice.oy;
+          const py = pos.y + juice.oy + reveal.dy;
           const seed = hashStr(sc.def.id);
           const fade = s.shuffleFadeFor(sc.def.id);
           if (fade) {
             const ease = fade.t * fade.t * (3 - 2 * fade.t);
             drawSprite(
               ctx,
-              screwSprite(fade.from, SCREW_RADIUS, { seed }),
+              screwSprite(fade.from, screwR, { seed }),
               px,
               py,
-              { alpha: alpha * (1 - ease), scale: juice.scale },
+              { alpha: nailAlpha * (1 - ease), scale: juice.scale },
             );
             drawSprite(
               ctx,
-              screwSprite(fade.to, SCREW_RADIUS, { seed }),
+              screwSprite(fade.to, screwR, { seed }),
               px,
               py,
-              { alpha: alpha * ease, scale: juice.scale },
+              { alpha: nailAlpha * ease, scale: juice.scale },
             );
           } else {
             drawSprite(
               ctx,
-              screwSprite(sc.def.color, SCREW_RADIUS, { seed }),
+              screwSprite(sc.def.color, screwR, { seed }),
               px,
               py,
-              { alpha, scale: juice.scale },
+              { alpha: nailAlpha, scale: juice.scale },
             );
           }
         }
       }
+    }
+
+    if (GameApp.DEBUG_BOARD_COLLISION) {
+      const front = s.world.minAliveLayer();
+      this.drawBoardCollisionDebug(
+        ctx,
+        [...s.world.boards.values()].filter((b) => b.alive && b.layer === front),
+      );
     }
 
     ctx.restore();

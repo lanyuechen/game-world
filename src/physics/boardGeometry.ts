@@ -92,8 +92,37 @@ export function holeRadiusForPolygon(outer: Vec2[], scale: number): number {
 }
 
 /**
+ * Compound body from grid cell AABBs (used when the board has interior voids).
+ * `parts` are already in world space (center + size); `angle` rotates each cell.
+ */
+export function createBoardPhysicsBodyFromParts(
+  parts: Array<{ x: number; y: number; w: number; h: number }>,
+  opts: BodyOpts,
+  angle = 0,
+): Matter.Body | null {
+  if (!parts.length) return null;
+  const pad = BOARD_COLLISION_PAD;
+  const pieces = parts.map((p, i) =>
+    Bodies.rectangle(p.x, p.y, Math.max(2, p.w + pad * 2), Math.max(2, p.h + pad * 2), {
+      ...opts,
+      angle,
+      label: `${opts.label}:part${i}`,
+    }),
+  );
+  const body = Body.create({
+    parts: pieces,
+    ...opts,
+  });
+  Body.setVelocity(body, { x: 0, y: 0 });
+  Body.setAngularVelocity(body, 0);
+  return body;
+}
+
+/**
  * Prefer a single rectangle when the outline is an axis-aligned box (stable hinges).
  * Otherwise concave-capable fromVertices + poly-decomp.
+ * Nail holes are NOT cut here — pass-through is handled in ScrewWorld.
+ * Interior wood voids use createBoardPhysicsBodyFromParts instead.
  */
 export function createBoardPhysicsBody(
   outerWorld: Vec2[],

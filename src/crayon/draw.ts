@@ -256,6 +256,16 @@ function strokePolyline(
 ) {
   if (pts.length < 2) return;
   ctx.beginPath();
+  appendPolyline(ctx, pts, closed);
+}
+
+/** Append a closed/open polyline to the current path (no beginPath). */
+function appendPolyline(
+  ctx: CanvasRenderingContext2D,
+  pts: Vec2[],
+  closed = true,
+) {
+  if (pts.length < 2) return;
   ctx.moveTo(pts[0].x, pts[0].y);
   for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
   if (closed) ctx.closePath();
@@ -303,8 +313,9 @@ function tornOutline(
 
 /**
  * Cream torn-paper backing under a board (sticker / ripped edge).
- * Draws a solid expanded jagged silhouette; place UNDER the board so the
- * white lip peeks out past the crayon ink.
+ * Fills only the outer lip ring (evenodd), not the board interior — so
+ * interior voids stay empty instead of solid white. Optional void polys get
+ * a white stroke rim (no fill). Place UNDER the board so the lip peeks out.
  */
 export function drawTornPaperRim(
   ctx: CanvasRenderingContext2D,
@@ -315,10 +326,13 @@ export function drawTornPaperRim(
     width?: number;
     color?: string;
     alpha?: number;
+    /** Interior cutouts — stroked white, never filled. */
+    voids?: Vec2[][];
   },
 ) {
   if (points.length < 3) return;
   const width = opts.width ?? 8;
+  const color = opts.color ?? '#FFFCF6';
   // Mild jaggedness only — mostly a soft white lip, not shredded
   const outer = tornOutline(points, opts.seed, width * 0.28, 7, 1);
   let cx = 0;
@@ -339,14 +353,32 @@ export function drawTornPaperRim(
 
   ctx.save();
   ctx.globalAlpha = opts.alpha ?? 1;
-  ctx.fillStyle = opts.color ?? '#FFFCF6';
-  strokePolyline(ctx, inflated, true);
-  ctx.fill();
-  ctx.strokeStyle = opts.color ?? '#FFFCF6';
+  ctx.fillStyle = color;
+  // Outer inflated ∪ board outline → evenodd leaves only the rim annulus.
+  ctx.beginPath();
+  appendPolyline(ctx, inflated, true);
+  appendPolyline(ctx, points, true);
+  ctx.fill('evenodd');
+
+  ctx.strokeStyle = color;
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   ctx.lineWidth = Math.max(1.8, width * 0.22);
+  strokePolyline(ctx, inflated, true);
   ctx.stroke();
+
+  // Void cutouts: white paper edge only (no interior fill).
+  const voids = opts.voids;
+  if (voids?.length) {
+    ctx.lineWidth = Math.max(2.4, width * 0.42);
+    for (let i = 0; i < voids.length; i++) {
+      const voidPoly = voids[i];
+      if (voidPoly.length < 3) continue;
+      const jagged = tornOutline(voidPoly, opts.seed + 41 + i * 9, width * 0.18, 6, -1);
+      strokePolyline(ctx, jagged, true);
+      ctx.stroke();
+    }
+  }
   ctx.restore();
 }
 
@@ -663,6 +695,35 @@ export function drawPauseIcon(
   ctx.fillStyle = color;
   drawBar(x - gap / 2 - barW);
   drawBar(x + gap / 2);
+  ctx.restore();
+}
+
+/** Back chevron (←) for circular corner buttons. */
+export function drawBackIcon(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size = 26,
+  color = INK,
+) {
+  const s = size;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = Math.max(3, s * 0.14);
+  // Shaft
+  ctx.beginPath();
+  ctx.moveTo(x + s * 0.28, y);
+  ctx.lineTo(x - s * 0.22, y);
+  ctx.stroke();
+  // Arrow head
+  ctx.beginPath();
+  ctx.moveTo(x - s * 0.08, y - s * 0.28);
+  ctx.lineTo(x - s * 0.32, y);
+  ctx.lineTo(x - s * 0.08, y + s * 0.28);
+  ctx.stroke();
   ctx.restore();
 }
 

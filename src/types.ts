@@ -13,8 +13,18 @@ export type ScrewColor =
 export interface ShapeDef {
   id: string;
   name: string;
-  /** Local-space polygon vertices around origin-ish layout */
+  /** Local-space outer polygon vertices */
   vertices: Vec2[];
+  /**
+   * Interior wood cutouts (local space). Multiple voids supported.
+   * Points inside a void are not solid wood.
+   */
+  voids?: Vec2[][];
+  /**
+   * Optional grid cell AABBs (center + size, local) for compound physics
+   * when voids are present. Ignored for solid boards.
+   */
+  solidParts?: Array<{ x: number; y: number; w: number; h: number }>;
   /** Area centroid in local space */
   com: Vec2;
   difficultyTag: 'easy' | 'mid' | 'hard';
@@ -59,6 +69,8 @@ export type ScreenId =
   | 'home'
   | 'play'
   | 'levels'
+  | 'design'
+  | 'shapes'
   | 'result'
   | 'settings'
   | 'privacy'

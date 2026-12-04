@@ -11,11 +11,17 @@
  * so Matter depenetration cannot yeet the plank.
  */
 import Matter from 'matter-js';
-import { circleOverlapsPolygon, getShape, transformVertex } from '../shapes/library';
+import {
+  circleOverlapsSolid,
+  getShape,
+  pointInSolid,
+  transformVertex,
+} from '../shapes/library';
 import type { LevelBoard, LevelDef, LevelScrew, Vec2 } from '../types';
 import {
   BOARD_COLLISION_PAD,
   createBoardPhysicsBody,
+  createBoardPhysicsBodyFromParts,
   holeRadiusForPolygon,
 } from './boardGeometry';
 
@@ -101,6 +107,8 @@ export interface RuntimeBoard {
   holesLocal: Vec2[];
   holesBodyLocal: Vec2[];
   outlineBodyLocal: Vec2[];
+  /** Interior wood cutouts in body-local space (multiple voids). */
+  voidsBodyLocal: Vec2[][];
   /** Physics hole radius used for pin pass-through. */
   holeRadius: number;
   /** One-nail mode: screw id for hard pin (no Matter Constraint). */
@@ -170,8 +178,23 @@ export class ScrewWorld {
       label: `board:${bd.id}`,
       collisionFilter: filter,
     };
-    // Collider is padded so it covers the visible white torn-paper rim.
-    let body = createBoardPhysicsBody(worldVerts, holeWorlds, holeR, opts);
+    // Prefer grid cell compound (stable, matches art). Fallback: outline poly.
+    let body: Matter.Body | null = null;
+    if (shape.solidParts?.length) {
+      const parts = shape.solidParts.map((p) => {
+        const c = this.authoredWorld(bd, origin, { x: p.x, y: p.y });
+        return {
+          x: c.x,
+          y: c.y,
+          w: p.w * bd.scale,
+          h: p.h * bd.scale,
+        };
+      });
+      // Centers already world-posed; angle orients each cell AABB with the board.
+      body = createBoardPhysicsBodyFromParts(parts, opts, bd.angle);
+    } else {
+      body = createBoardPhysicsBody(worldVerts, holeWorlds, holeR, opts);
+    }
     if (!body) {
       const c = this.authoredWorld(bd, origin, shape.com);
       const pad = BOARD_COLLISION_PAD;
@@ -196,6 +219,12 @@ export class ScrewWorld {
       const p = worldToBodyLocal(board.body, this.authoredWorld(board.pose, origin, v));
       return { x: p.x, y: p.y };
     });
+    board.voidsBodyLocal = (shape.voids ?? []).map((voidPoly) =>
+      voidPoly.map((v) => {
+        const p = worldToBodyLocal(board.body, this.authoredWorld(board.pose, origin, v));
+        return { x: p.x, y: p.y };
+      }),
+    );
     board.holesBodyLocal = holesLocal.map((h) => {
       const p = worldToBodyLocal(board.body, this.authoredWorld(board.pose, origin, h));
       return { x: p.x, y: p.y };
@@ -258,14 +287,16 @@ export class ScrewWorld {
     }
     const local = board.holesBodyLocal[screw.holeIndex];
     if (!local) return;
+    // solidParts compounds go numerically unstable above ~0.2 stiffness
+    // (solver ↔ multi-part mass feedback). Keep outline bodies firmer.
     const composite = board.body.parts.length > 1;
     screw.constraint = Constraint.create({
       bodyA: board.body,
       pointA: { x: local.x, y: local.y },
       bodyB: screw.body,
       pointB: { x: 0, y: 0 },
-      stiffness: composite ? 0.72 : 0.85,
-      damping: 0.18,
+      stiffness: composite ? 0.14 : 0.85,
+      damping: composite ? 0.22 : 0.18,
       length: 0,
     });
     World.add(this.engine.world, screw.constraint);
@@ -273,24 +304,27 @@ export class ScrewWorld {
 
   /**
    * Hard revolute correction after the solver: keep hole on pin without killing ω.
-   * Matter Constraints alone slip on long levers / compound boards.
+   * Only for non-compound (outline) bodies — solidParts compounds use a soft
+   * constraint; hard correction here fights board–board contacts and jitters.
    */
   private enforceHardHinges() {
     for (const board of this.boards.values()) {
       if (!board.alive || !board.hingeScrewId || board.body.isStatic) continue;
+      // Compound: soft hinge only. Hard snap vs neighbor contacts → buzz.
+      if (board.body.parts.length > 1) continue;
       const screw = this.screws.get(board.hingeScrewId);
       if (!screw || screw.removed) continue;
       const local = board.holesBodyLocal[screw.holeIndex];
       if (!local) continue;
 
-      Sleeping.set(board.body, false);
-
       const pin = { x: screw.body.position.x, y: screw.body.position.y };
       const hole = bodyLocalToWorld(board.body, local);
       const dx = pin.x - hole.x;
       const dy = pin.y - hole.y;
-      // Ignore sub-pixel slip — correcting every frame fights the soft constraint and jitters.
-      if (dx * dx + dy * dy > 0.35 * 0.35) {
+      const slip2 = dx * dx + dy * dy;
+      // Ignore sub-pixel slip — correcting every frame fights the soft constraint.
+      if (slip2 > 0.35 * 0.35) {
+        Sleeping.set(board.body, false);
         Body.translate(board.body, { x: dx, y: dy });
       }
 
@@ -301,6 +335,7 @@ export class ScrewWorld {
       const vPinX = vx - w * r.y;
       const vPinY = vy + w * r.x;
       if (vPinX * vPinX + vPinY * vPinY > 0.0004) {
+        Sleeping.set(board.body, false);
         Body.setVelocity(board.body, { x: vx - vPinX, y: vy - vPinY });
       }
     }
@@ -324,6 +359,7 @@ export class ScrewWorld {
         if (!pinBoard?.alive || pinBoard.layer >= board.layer) continue;
 
         const poly = this.boardWorldPolygon(board.id);
+        const voids = this.boardWorldVoids(board.id);
         const holeR = board.holeRadius + BLOCKER_RADIUS + (wasOff ? 3 : 0);
         let inHole = false;
         for (const local of board.holesBodyLocal) {
@@ -333,7 +369,8 @@ export class ScrewWorld {
             break;
           }
         }
-        const inWood = poly.length >= 3 && pointInPoly(pos, poly);
+        const inWood =
+          poly.length >= 3 && pointInSolid({ x: pos.x, y: pos.y }, poly, voids);
         // Stay disabled a bit longer after leaving the exact outline (hysteresis).
         const nearWood =
           wasOff &&
@@ -396,8 +433,16 @@ export class ScrewWorld {
       applyFilter(board.body, boardFilter(board.layer, true));
       Sleeping.set(board.body, false);
       this.attachHingeConstraint(board, hinge);
-      board.body.frictionAir = 0.022;
-      board.body.sleepThreshold = Infinity;
+      // Extra air drag + no bounce so resting against neighbors settles
+      // instead of buzzing (constraint ↔ contact solver).
+      board.body.frictionAir = 0.045;
+      board.body.restitution = 0;
+      for (const part of board.body.parts) {
+        part.frictionAir = 0.045;
+        part.restitution = 0;
+      }
+      // Allow sleep once nearly still (was Infinity → perpetual micro-jitter).
+      board.body.sleepThreshold = 60;
       Body.setVelocity(board.body, { x: 0, y: 0 });
       Body.setAngularVelocity(board.body, 0);
       return;
@@ -467,6 +512,7 @@ export class ScrewWorld {
         holesLocal: [],
         holesBodyLocal: [],
         outlineBodyLocal: [],
+        voidsBodyLocal: [],
         holeRadius,
         hingeScrewId: null,
       };
@@ -623,7 +669,8 @@ export class ScrewWorld {
       if (!pos) continue;
       const dx = pos.x - x;
       const dy = pos.y - y;
-      if (dx * dx + dy * dy > (SCREW_RADIUS + 10) ** 2) continue;
+      const hitR = SCREW_RADIUS * Math.max(0.35, board.pose.scale) + 10;
+      if (dx * dx + dy * dy > hitR * hitR) continue;
       const occluded = this.isScrewOccluded(s.def.id, maxVisible);
       if (
         !best ||
@@ -649,9 +696,20 @@ export class ScrewWorld {
       if (!b.alive || b.layer >= myBoard.layer || b.layer > maxVisibleLayer) continue;
       const poly = this.boardWorldPolygon(b.id);
       // Any overlap of the screw head with upper wood blocks unscrewing.
-      if (circleOverlapsPolygon(pos, SCREW_RADIUS, poly)) return true;
+      const headR = SCREW_RADIUS * Math.max(0.35, myBoard.pose.scale);
+      const voids = this.boardWorldVoids(b.id);
+      if (circleOverlapsSolid(pos, headR, poly, voids)) return true;
     }
     return false;
+  }
+
+  /** Interior void polygons in world space. */
+  boardWorldVoids(boardId: string): Vec2[][] {
+    const b = this.boards.get(boardId);
+    if (!b) return [];
+    return b.voidsBodyLocal.map((voidPoly) =>
+      voidPoly.map((local) => bodyLocalToWorld(b.body, local)),
+    );
   }
 
   /**
@@ -685,18 +743,4 @@ export class ScrewWorld {
     this.clearLevel();
     Engine.clear(this.engine);
   }
-}
-
-function pointInPoly(p: Vec2, poly: Vec2[]): boolean {
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i].x;
-    const yi = poly[i].y;
-    const xj = poly[j].x;
-    const yj = poly[j].y;
-    const intersect =
-      yi > p.y !== yj > p.y && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi + 1e-9) + xi;
-    if (intersect) inside = !inside;
-  }
-  return inside;
 }

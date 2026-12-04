@@ -1,9 +1,9 @@
 import { SCREW_RADIUS } from '../physics/ScrewWorld';
 import {
-  SHAPE_LIBRARY,
+  allShapes,
   boardWorldAabb,
   boardWorldVertices,
-  circleOverlapsPolygon,
+  circleOverlapsSolid,
   getShape,
   polygonsOverlap,
   transformVertex,
@@ -74,12 +74,120 @@ export function difficultyParams(index: number): GenParams {
   };
 }
 
-function shapePoolForLevel(index: number): ShapeDef[] {
-  if (index < 12) return SHAPE_LIBRARY.filter((s) => s.difficultyTag === 'easy');
-  if (index < 40) {
-    return SHAPE_LIBRARY.filter((s) => s.difficultyTag !== 'hard');
+/** Dense params for the home-screen ops test level (10+ stack). */
+export function testLevelParams(seed = Date.now()): GenParams {
+  return {
+    index: 1,
+    seed,
+    colors: 7,
+    /** Cap 12 — pin collision categories only support layers 0..12. */
+    layers: 12,
+    boardsPerLayer: 4,
+    bufferSlots: 6,
+    bucketSize: 3,
+    binSlots: 2,
+  };
+}
+
+function shapePoolForLevel(index: number, opts?: { fullLibrary?: boolean }): ShapeDef[] {
+  const lib = allShapes();
+  if (!lib.length) return lib;
+  if (opts?.fullLibrary) return lib;
+  let pool: ShapeDef[];
+  if (index < 12) pool = lib.filter((s) => s.difficultyTag === 'easy');
+  else if (index < 40) pool = lib.filter((s) => s.difficultyTag !== 'hard');
+  else pool = lib;
+  return pool.length ? pool : lib;
+}
+
+/** Generate one level with retries (same strategy as generateMany). */
+export function generateLevelOrFallback(
+  index: number,
+  opts?: {
+    /** Override RNG seed (e.g. Date.now() for a fresh layout each open). */
+    seed?: number;
+    /** Force dense params + full shape pool (home “开始游戏” test). */
+    test?: boolean;
+  },
+): LevelDef {
+  const base = opts?.test
+    ? testLevelParams(opts.seed ?? Date.now())
+    : { ...difficultyParams(index), ...(opts?.seed != null ? { seed: opts.seed } : {}) };
+  const seed0 = base.seed;
+  const genOpts = {
+    fullLibrary: !!opts?.test,
+    // Test stack is for stress/layout — don't reject dense packs as "unsolvable".
+    skipSolvable: !!opts?.test,
+  };
+  for (let attempt = 0; attempt < 48; attempt++) {
+    const level = generateLevel(
+      { ...base, seed: seed0 + attempt * 17 },
+      genOpts,
+    );
+    if (level) {
+      if (opts?.test) {
+        level.id = 'TEST';
+        level.name = '测试关卡';
+        level.hint = '12 层复杂动态关 · 每次进入重新生成';
+      }
+      return level;
+    }
   }
-  return SHAPE_LIBRARY;
+  const soft = generateLevel(
+    {
+      ...base,
+      seed: seed0 + 999,
+      colors: Math.max(2, base.colors - 1),
+      // Keep test levels deep even on soft fallback.
+      layers: opts?.test ? Math.max(10, base.layers - 1) : Math.max(1, base.layers - 1),
+      boardsPerLayer: Math.max(opts?.test ? 3 : 1, base.boardsPerLayer - 1),
+      bufferSlots: base.bufferSlots + 1,
+    },
+    genOpts,
+  );
+  if (soft) {
+    if (opts?.test) {
+      soft.id = 'TEST';
+      soft.name = '测试关卡';
+      soft.hint = '12 层复杂动态关 · 每次进入重新生成';
+    }
+    return soft;
+  }
+  // Last resort: single board from any shape so play never hard-crashes.
+  const pool = allShapes();
+  if (!pool.length) {
+    throw new Error('No shapes available to generate a level');
+  }
+  const shape = pool[0];
+  const holes = shape.defaultHoles;
+  const color = COLORS[0];
+  return {
+    id: opts?.test ? 'TEST' : `L${index}`,
+    index,
+    seed: seed0,
+    name: opts?.test ? '测试关卡' : `第 ${index} 关`,
+    hint: opts?.test ? '复杂动态关 · 每次进入重新生成' : undefined,
+    bufferSlots: 5,
+    bucketSize: 3,
+    binSlots: 1,
+    boards: [
+      {
+        id: 'b0',
+        shapeId: shape.id,
+        layer: 0,
+        x: 320,
+        y: 360,
+        angle: 0,
+        scale: 1,
+      },
+    ],
+    screws: holes.map((h, i) => ({
+      id: `s${i}`,
+      boardId: 'b0',
+      color,
+      local: { ...h },
+    })),
+  };
 }
 
 function boardHalfExtents(shape: ShapeDef, scale: number, angle: number): {
@@ -234,14 +342,10 @@ function placeLayerBoards(
 
     for (let attempt = 0; attempt < 24 && !created; attempt++) {
       const shape = pick(rnd, pool);
-      // Size shrink on retry (par-shape reductionFactor ~0.15)
-      const sizeReduction = Math.floor(attempt / 3) * 0.12;
-      const baseScale =
-        (index < 15 ? 0.95 : 0.78) + rnd() * 0.18 - sizeReduction;
-      const scale = Math.max(0.45, baseScale);
-      // Bars prefer axis-aligned; others slight tilt
-      const isBar =
-        shape.id.startsWith('bar_') || shape.id.startsWith('capsule_');
+      // Unit system is absolute vs screw hole size — keep scale at 1.
+      const scale = 1;
+      // Thin 1×N bars prefer axis-aligned; wider rects slight tilt.
+      const isBar = /^rect_1x/.test(shape.id);
       const angle = isBar
         ? rnd() < 0.5
           ? 0
@@ -289,10 +393,13 @@ function screwOccludedAtRest(
   for (const b of boards) {
     if (!aliveBoardIds.has(b.id)) continue;
     if (b.layer >= board.layer) continue;
-    const shape = SHAPE_LIBRARY.find((s) => s.id === b.shapeId)!;
+    const shape = getShape(b.shapeId);
     const poly = boardWorldVertices(shape, b.x, b.y, b.angle, b.scale);
     // Match runtime: any screw-head overlap with upper wood blocks.
-    if (circleOverlapsPolygon(pos, SCREW_RADIUS, poly)) return true;
+    const voids = (shape.voids ?? []).map((vp) =>
+      vp.map((v) => transformVertex(v, b.x, b.y, b.angle, b.scale)),
+    );
+    if (circleOverlapsSolid(pos, SCREW_RADIUS, poly, voids)) return true;
   }
   return false;
 }
@@ -429,10 +536,13 @@ function assignColors(
   }
 }
 
-export function generateLevel(params: GenParams): LevelDef | null {
+export function generateLevel(
+  params: GenParams,
+  opts?: { fullLibrary?: boolean; skipSolvable?: boolean },
+): LevelDef | null {
   const rnd = mulberry32(params.seed);
   const colorPool = COLORS.slice(0, params.colors);
-  const pool = shapePoolForLevel(params.index);
+  const pool = shapePoolForLevel(params.index, opts);
   const boards: LevelBoard[] = [];
   const screws: LevelScrew[] = [];
   let screwSeq = 0;
@@ -476,7 +586,7 @@ export function generateLevel(params: GenParams): LevelDef | null {
     screws,
   };
 
-  if (!isSolvableDiscrete(level)) return null;
+  if (!opts?.skipSolvable && !isSolvableDiscrete(level)) return null;
   return level;
 }
 
@@ -528,7 +638,7 @@ export function makeTutorialLevels(): LevelDef[] {
 
   return [
     (() => {
-      // Ultra-simple FTUE: one square, three same-color screws, no swing.
+      // Ultra-simple FTUE: 1×8 bar, three same-color screws, no swing.
       const level = mk(
         1,
         '第一课：拧下来',
@@ -536,19 +646,15 @@ export function makeTutorialLevels(): LevelDef[] {
         [
           {
             id: 'b0',
-            shapeId: 'square',
+            shapeId: 'rect_1x8_n3',
             layer: 0,
             x: 320,
             y: 360,
-            angle: 0,
-            scale: 1.35,
+            angle: Math.PI / 2,
+            scale: 1,
           },
         ],
-        [
-          { id: 's0', boardId: 'b0', color: 'red', local: { x: -28, y: -28 } },
-          { id: 's1', boardId: 'b0', color: 'red', local: { x: 28, y: -28 } },
-          { id: 's2', boardId: 'b0', color: 'red', local: { x: 0, y: 28 } },
-        ],
+        screwsOnShape('b0', 'rect_1x8_n3', ['red', 'red', 'red'], 's'),
       );
       level.binSlots = 1;
       level.noHinge = true;
@@ -561,58 +667,62 @@ export function makeTutorialLevels(): LevelDef[] {
       [
         {
           id: 'b0',
-          shapeId: 'capsule_h',
+          shapeId: 'rect_1x8_n3',
           layer: 0,
-          x: 200,
-          y: 340,
-          angle: 0,
-          scale: 1.05,
+          x: 220,
+          y: 360,
+          angle: Math.PI / 2,
+          scale: 1,
         },
         {
           id: 'b1',
-          shapeId: 'capsule_h',
+          shapeId: 'rect_1x8_n3',
           layer: 0,
-          x: 440,
-          y: 340,
-          angle: 0,
-          scale: 1.05,
+          x: 430,
+          y: 360,
+          angle: Math.PI / 2,
+          scale: 1,
         },
       ],
       [
-        ...screwsOnShape('b0', 'capsule_h', ['blue', 'blue', 'blue'], 's'),
-        ...screwsOnShape('b1', 'capsule_h', ['green', 'green', 'green'], 't'),
+        ...screwsOnShape('b0', 'rect_1x8_n3', ['blue', 'blue', 'blue'], 's'),
+        ...screwsOnShape('b1', 'rect_1x8_n3', ['green', 'green', 'green'], 't'),
       ],
     ),
-    mk(
-      3,
-      '第三课：暂存位',
-      '没有对应颜色盒子时，螺丝会进入中间暂存',
-      [
-        {
-          id: 'b0',
-          shapeId: 'L',
-          layer: 0,
-          x: 200,
-          y: 320,
-          angle: 0,
-          scale: 0.95,
-        },
-        {
-          id: 'b1',
-          shapeId: 'plank',
-          layer: 0,
-          x: 440,
-          y: 340,
-          angle: -0.12,
-          scale: 0.9,
-        },
-      ],
-      [
-        ...screwsOnShape('b0', 'L', ['orange', 'orange', 'orange'], 's'),
-        ...screwsOnShape('b1', 'plank', ['purple', 'purple', 'purple'], 't'),
-      ],
-      4,
-    ),
+    (() => {
+      const level = mk(
+        3,
+        '第三课：暂存位',
+        '没有对应颜色盒子时，螺丝会进入中间暂存',
+        [
+          {
+            id: 'b0',
+            shapeId: 'rect_1x8_n3',
+            layer: 0,
+            x: 220,
+            y: 340,
+            angle: Math.PI / 2,
+            scale: 1,
+          },
+          {
+            id: 'b1',
+            shapeId: 'rect_1x8_n3',
+            layer: 0,
+            x: 430,
+            y: 340,
+            angle: Math.PI / 2,
+            scale: 1,
+          },
+        ],
+        [
+          ...screwsOnShape('b0', 'rect_1x8_n3', ['orange', 'orange', 'orange'], 's'),
+          ...screwsOnShape('b1', 'rect_1x8_n3', ['purple', 'purple', 'purple'], 't'),
+        ],
+        4,
+      );
+      level.binSlots = 1;
+      return level;
+    })(),
     mk(
       4,
       '第四课：遮挡',
@@ -620,26 +730,26 @@ export function makeTutorialLevels(): LevelDef[] {
       [
         {
           id: 'b0',
-          shapeId: 'bar_h',
+          shapeId: 'rect_1x8_n3',
           layer: 0,
           x: 320,
-          y: 280,
+          y: 300,
           angle: 0,
-          scale: 0.95,
+          scale: 1,
         },
         {
           id: 'b1',
-          shapeId: 'plank_wide',
+          shapeId: 'rect_4x4_n4',
           layer: 1,
           x: 320,
-          y: 340,
-          angle: 0.08,
+          y: 360,
+          angle: 0,
           scale: 1,
         },
       ],
       [
-        ...screwsOnShape('b0', 'bar_h', ['teal', 'teal', 'teal'], 's'),
-        ...screwsOnShape('b1', 'plank_wide', ['brown', 'brown', 'brown'], 't'),
+        ...screwsOnShape('b0', 'rect_1x8_n3', ['teal', 'teal', 'teal'], 's'),
+        ...screwsOnShape('b1', 'rect_4x4_n4', ['brown', 'brown', 'brown', 'brown'], 't'),
       ],
     ),
     mk(
@@ -649,15 +759,15 @@ export function makeTutorialLevels(): LevelDef[] {
       [
         {
           id: 'b0',
-          shapeId: 'T',
+          shapeId: 'rect_1x8_n3',
           layer: 0,
           x: 320,
-          y: 300,
-          angle: 0,
-          scale: 0.9,
+          y: 320,
+          angle: 0.2,
+          scale: 1,
         },
       ],
-      screwsOnShape('b0', 'T', ['pink', 'pink', 'pink'], 's'),
+      screwsOnShape('b0', 'rect_1x8_n3', ['pink', 'pink', 'pink'], 's'),
     ),
   ];
 }

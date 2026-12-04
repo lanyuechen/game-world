@@ -40,13 +40,11 @@ if (fs.existsSync(fontsSrc)) {
   fs.cpSync(fontsSrc, path.join(outDir, 'fonts'), { recursive: true });
 }
 
-// Keep a stable BGM path for InnerAudioContext (Vite may also emit hashed assets/).
+// Keep a stable BGM path for InnerAudioContext (single copy — package ≤4MB).
 const bgmSrc = path.join(root, 'assets/audio/bgm.mp3');
 if (fs.existsSync(bgmSrc)) {
   fs.mkdirSync(path.join(outDir, 'assets'), { recursive: true });
   fs.cpSync(bgmSrc, path.join(outDir, 'assets/bgm.mp3'));
-  fs.mkdirSync(path.join(outDir, 'audio'), { recursive: true });
-  fs.cpSync(bgmSrc, path.join(outDir, 'audio/bgm.mp3'));
 }
 
 // Share cover for wx/tt.shareAppMessage imageUrl (local package path only).
@@ -143,7 +141,15 @@ if (target === 'wechat') {
     JSON.stringify(
       {
         description: '吃饭睡觉打螺丝',
-        packOptions: { ignore: [], include: [] },
+        packOptions: {
+          ignore: [
+            { type: 'file', value: 'README_UPLOAD.txt' },
+            { type: 'file', value: 'game-bundle.js' },
+            { type: 'file', value: 'web-adapter.js' },
+            { type: 'suffix', value: '.map' },
+          ],
+          include: [],
+        },
         setting: {
           urlCheck: false,
           // Vite already emits ES2018 IIFE — leave es6 off to avoid DevTools re-bundling.
@@ -203,12 +209,24 @@ fs.writeFileSync(
   path.join(outDir, 'game.js'),
   `${adapterSrc}\n;\n${bundleSrc}\n`,
 );
-// Keep loose copies only for debugging; entry is game.js alone.
-fs.writeFileSync(path.join(outDir, 'web-adapter.js'), adapterSrc);
 
-// Drop browser-only index.html so tools don't treat this as a web project.
-const htmlPath = path.join(outDir, 'index.html');
-if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
+// Drop duplicates / browser leftovers — WeChat main package limit is 4MB.
+const dropNames = [
+  'index.html',
+  'game-bundle.js',
+  'web-adapter.js',
+  // Legacy path from older packs (BGM now only under assets/).
+  path.join('audio', 'bgm.mp3'),
+];
+for (const name of dropNames) {
+  const p = path.join(outDir, name);
+  fs.rmSync(p, { force: true });
+}
+// Remove empty audio/ if present.
+const audioDir = path.join(outDir, 'audio');
+if (fs.existsSync(audioDir) && fs.readdirSync(audioDir).length === 0) {
+  fs.rmSync(audioDir, { recursive: true, force: true });
+}
 
 fs.writeFileSync(
   path.join(outDir, 'README_UPLOAD.txt'),
@@ -216,4 +234,34 @@ fs.writeFileSync(
     (cssHref ? `CSS: ${cssHref}\n` : ''),
 );
 
-console.log(`Packed ${target} mini-game -> ${outDir}`);
+function walkFiles(dir, base = dir, out = []) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkFiles(p, base, out);
+    else out.push({ rel: path.relative(base, p), size: fs.statSync(p).size });
+  }
+  return out;
+}
+const files = walkFiles(outDir).sort((a, b) => b.size - a.size);
+const bytes = files.reduce((n, f) => n + f.size, 0);
+const kb = Math.round(bytes / 1024);
+const limitKb = 4 * 1024;
+const over = target === 'wechat' && kb > limitKb;
+console.log(
+  `Packed ${target} mini-game -> ${outDir} (${kb}KB` +
+    (target === 'wechat' ? `, limit ${limitKb}KB${over ? ' ⚠ OVER' : ' ✓'}` : '') +
+    ')',
+);
+console.log('Top files:');
+for (const f of files.slice(0, 8)) {
+  console.log(`  ${String(Math.round(f.size / 1024)).padStart(5)}KB  ${f.rel}`);
+}
+if (over) {
+  console.error(
+    `\nWeChat main package exceeds 4MB (${kb}KB).\n` +
+      'Shrink: compress fonts/BGM/share-cover, drop unused shapes from library.json,\n' +
+      'avoid duplicate assets, or move large media to a subpackage / CDN.\n' +
+      'See docs/PUBLISH_WECHAT.md § Package size.',
+  );
+  process.exit(1);
+}
